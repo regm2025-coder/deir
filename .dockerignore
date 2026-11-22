@@ -1,0 +1,7 @@
+instance/
+tests/
+__pycache__/
+*.pyc
+.git
+.env
+README_AR.md

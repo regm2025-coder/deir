@@ -1,0 +1,26 @@
+# معاينة مجانية على Render — بيانات مؤقتة تضيع عند إعادة التشغيل أو بعد الخمول. ليست للإنتاج.
+services:
+  - type: web
+    name: deir-preview
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    autoDeploy: false
+    envVars:
+      - key: DEIR_ENV
+        value: production                 # HTTPS وكوكيز Secure وHSTS
+      - key: DEIR_DATA_DIR
+        value: /data
+      - key: DEIR_ALLOW_NON_MOUNT
+        value: "1"                        # لا يوجد قرص دائم في الخطة المجانية
+      - key: DEIR_ALLOW_PLACEHOLDER_EVENTS
+        value: "1"                        # أسماء المناسبات المؤقتة مقبولة في المعاينة فقط
+      - key: DEIR_BACKUP_EVERY_HOURS
+        value: "0"                        # لا فائدة من نسخ تلقائي على قرص مؤقت
+      - key: DEIR_TZ
+        value: Asia/Aden
+      - key: DEIR_SECRET_KEY
+        generateValue: true
+      - key: DEIR_SETUP_CODE
+        sync: false                       # تكتبه أنت في لوحة Render عند الإنشاء

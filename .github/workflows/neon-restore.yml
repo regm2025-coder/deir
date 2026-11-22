@@ -1,0 +1,36 @@
+# استعادة نسخة احتياطية إلى قاعدة Neon **جديدة وفارغة** (أنشئ مشروع/فرع Neon جديداً أولاً ثم ضع رابطه المباشر في السر DATABASE_URL_RESTORE).
+# المدخل run_id: رقم تشغيل "Neon backup" الذي يحوي النسخة (يظهر في رابط صفحة التشغيل).
+name: Neon restore
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "رقم تشغيل Neon backup"
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: تثبيت عميل PostgreSQL 17
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-17
+      - uses: actions/download-artifact@v4
+        with:
+          name: deir-pg-backup
+          path: backups
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: استعادة (ترفض أي قاعدة غير فارغة)
+        env:
+          DATABASE_URL_DIRECT: ${{ secrets.DATABASE_URL_RESTORE }}
+        run: |
+          export PATH="/usr/lib/postgresql/17/bin:$PATH"
+          F="$(ls backups/deir-pg-*.dump | sort | tail -n 1)"
+          scripts/restore_pg.sh "$F" --yes

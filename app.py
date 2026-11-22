@@ -1,0 +1,1720 @@
+#!/usr/bin/env python3
+"""نظام الدير — إدارة الأعضاء والخطوط والبطاقات والمناسبات والحضور.
+
+الخادم: Flask + SQLite. كل الصلاحيات تُفرض هنا في الخادم، وليس في الواجهة.
+أوامر سطر الأوامر:
+    python app.py init-db                 إنشاء قاعدة البيانات
+    python app.py create-admin            إنشاء حساب مشرف الدير الأول
+    python app.py run                     تشغيل خادم التطوير (للإنتاج استخدم gunicorn)
+    python app.py backup [--out DIR]      نسخة احتياطية (قاعدة + صور)
+    python app.py list-backups            عرض النسخ المتوفرة
+    python app.py restore FILE --yes      استعادة نسخة (الخادم متوقف)
+المناسبات الست ثابتة نهائياً: لا يوجد أي أمر أو واجهة لتغيير أسمائها.
+"""
+import base64
+import datetime as dt
+import getpass
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import secrets
+import sys
+import threading
+import time
+import unicodedata
+from contextlib import contextmanager
+from functools import wraps
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import openpyxl
+from flask import Flask, g, jsonify, request, send_file, send_from_directory, session
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from PIL import Image, ImageOps
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import check_password_hash, generate_password_hash
+
+import backup as bk
+import database as DB
+import pdfgen
+
+PROD = os.environ.get("DEIR_ENV") == "production"
+USE_PG = DB.BACKEND == "postgres"      # PostgreSQL (Neon) عند ضبط DATABASE_URL، وإلا SQLite المحلية
+ON_VERCEL = bool(os.environ.get("VERCEL"))
+BASE = Path(__file__).resolve().parent
+DATA_DIR = Path(os.environ.get("DEIR_DATA_DIR") or (Path("/tmp/deir") if USE_PG else BASE / "instance"))
+BACKUP_DIR = Path(os.environ.get("DEIR_BACKUP_DIR") or DATA_DIR / "backups")
+DB_PATH = DATA_DIR / "deir.db"
+UPLOAD_DIR = DATA_DIR / "uploads"
+STATIC_DIR = BASE / "static"
+if not USE_PG:  # مع PostgreSQL لا نكتب على القرص إطلاقاً (نظام ملفات Vercel للقراءة فقط)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+try:
+    LOCAL_TZ = ZoneInfo(os.environ.get("DEIR_TZ", "Asia/Aden"))
+except Exception:  # noqa: BLE001
+    LOCAL_TZ = dt.timezone.utc
+
+# حد جسم الطلب في Vercel هو 4.5MB، لذلك نخفض حد الصورة هناك (الواجهة تصغّر الصور أصلاً إلى ≤900px)
+MAX_UPLOAD = int(float(os.environ.get("DEIR_MAX_UPLOAD_MB", "3.5" if ON_VERCEL else "6")) * 1024 * 1024)
+ALLOWED_IMG = {"JPEG", "PNG", "WEBP", "GIF"}
+FIRST_MEMBER_NO = 100001
+Image.MAX_IMAGE_PIXELS = 40_000_000
+
+app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD + 512 * 1024
+app.config["JSON_AS_ASCII"] = False
+if PROD or os.environ.get("DEIR_BEHIND_PROXY") == "1":
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+
+
+def _load_secret():
+    env = os.environ.get("DEIR_SECRET_KEY")
+    if env:
+        return env
+    if USE_PG:
+        raise SystemExit("DEIR_SECRET_KEY مطلوب عند استخدام PostgreSQL (لا يوجد قرص دائم لحفظ مفتاح الجلسات).")
+    f = DATA_DIR / "secret.key"
+    if not f.exists():
+        f.write_text(secrets.token_hex(32))
+        try:
+            f.chmod(0o600)
+        except OSError:
+            pass
+    return f.read_text().strip()
+
+
+app.secret_key = _load_secret()
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=PROD or os.environ.get("DEIR_SECURE_COOKIES") == "1",
+    SESSION_COOKIE_NAME="deir_session",
+    PERMANENT_SESSION_LIFETIME=dt.timedelta(hours=12),
+)
+
+
+# ------------------------------------------------------------------ قاعدة البيانات
+def connect():
+    return DB.connect(DB_PATH)
+
+
+def db():
+    if "db" not in g:
+        g.db = connect()
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(_exc):
+    d = g.pop("db", None)
+    if d is not None:
+        d.close()
+
+
+@contextmanager
+def tx():
+    d = db()
+    d.begin()
+    try:
+        yield d
+        d.commit()
+    except BaseException:
+        try:
+            d.rollback()
+        except DB.Error:
+            pass
+        raise
+
+
+_PLACEHOLDER_EVENT = re.compile(r"^المناسبة (الأولى|الثانية|الثالثة|الرابعة|الخامسة|السادسة)$")
+
+
+def event_names():
+    """أسماء المناسبات الست: من DEIR_EVENT_NAMES (مفصولة بـ |) أو من events.json. تُستخدم مرة واحدة عند إنشاء القاعدة."""
+    env = os.environ.get("DEIR_EVENT_NAMES")
+    names = [n.strip() for n in env.split("|")] if env else json.loads((BASE / "events.json").read_text(encoding="utf-8"))
+    names = [str(n).strip() for n in names]
+    if len(names) != 6 or len(set(names)) != 6 or not all(names):
+        raise SystemExit("أسماء المناسبات يجب أن تكون ستة أسماء مختلفة وغير فارغة (DEIR_EVENT_NAMES أو events.json)")
+    return names
+
+
+def init_db():
+    c = connect()
+    DB.init_schema(c, BASE)
+    if c.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0:
+        names = event_names()
+        # الأسماء تُثبَّت نهائياً بعد هذه اللحظة؛ نمنع الإنشاء الإنتاجي بأسماء مؤقتة
+        if PROD and all(_PLACEHOLDER_EVENT.match(n) for n in names) and os.environ.get("DEIR_ALLOW_PLACEHOLDER_EVENTS") != "1":
+            c.close()
+            raise SystemExit("رفض الإنشاء: أسماء المناسبات ما زالت مؤقتة وستُثبَّت نهائياً. "
+                             "ضع الأسماء الحقيقية في DEIR_EVENT_NAMES (مثال: \"اسم1|اسم2|...|اسم6\") ثم أعد التشغيل.")
+        for i, n in enumerate(names, 1):
+            c.execute("INSERT INTO events(id, name) VALUES (?, ?)", (i, n))
+    c.execute("INSERT INTO settings(key, value) VALUES ('monastery_name', 'الدير') ON CONFLICT(key) DO NOTHING")
+    c.close()
+
+
+_lock_handle = None
+
+
+def startup_checks():
+    """فحوص التخزين الدائم والقفل. تُستدعى قبل init_db عند التشغيل."""
+    global _lock_handle
+    if USE_PG:  # لا قرص ولا قفل ملفات: القاعدة خارجية ودائمة
+        if PROD and not os.environ.get("DEIR_SECRET_KEY"):
+            raise SystemExit("DEIR_SECRET_KEY مطلوب في الإنتاج.")
+        return
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    probe = DATA_DIR / ".write-test"
+    try:
+        probe.write_text("ok")
+        probe.unlink()
+    except OSError as e:
+        raise SystemExit(f"مجلد البيانات غير قابل للكتابة: {DATA_DIR} ({e})")
+    if PROD:
+        if not os.environ.get("DEIR_DATA_DIR"):
+            raise SystemExit("في الإنتاج يجب ضبط DEIR_DATA_DIR على مسار قرص دائم (Volume).")
+        if not os.path.ismount(DATA_DIR) and os.environ.get("DEIR_ALLOW_NON_MOUNT") != "1":
+            raise SystemExit(f"{DATA_DIR} ليس نقطة تركيب لقرص دائم؛ بياناتك قد تضيع عند إعادة النشر. "
+                             "ركّب Volume على هذا المسار، أو إن كانت الاستضافة تحفظه فعلاً فاضبط DEIR_ALLOW_NON_MOUNT=1.")
+    try:  # قفل مشترك: يمنع الاستعادة أثناء عمل الخادم
+        import fcntl
+        _lock_handle = open(DATA_DIR / ".deir.lock", "a")
+        fcntl.flock(_lock_handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except (ImportError, OSError):
+        pass
+
+
+def start_backup_thread():
+    hours = float(os.environ.get("DEIR_BACKUP_EVERY_HOURS", "24"))
+    keep = int(os.environ.get("DEIR_BACKUP_KEEP", "14"))
+    if hours <= 0 or USE_PG:  # مع PostgreSQL النسخ عبر scripts/backup_pg.sh (pg_dump)
+        return
+
+    def loop():
+        time.sleep(45)
+        while True:
+            try:
+                existing = bk.list_backups(BACKUP_DIR)
+                newest = existing[-1].stat().st_mtime if existing else 0
+                if time.time() - newest >= hours * 3600:
+                    path, _ = bk.make_backup(DATA_DIR, BACKUP_DIR, keep=keep)
+                    app.logger.info("backup created: %s", path.name)
+            except Exception:  # noqa: BLE001
+                app.logger.exception("scheduled backup failed")
+            time.sleep(600)
+
+    threading.Thread(target=loop, name="deir-backup", daemon=True).start()
+
+
+# ------------------------------------------------------------------ أخطاء
+class ApiError(Exception):
+    def __init__(self, message, status=400, **extra):
+        super().__init__(message)
+        self.message, self.status, self.extra = message, status, extra
+
+
+@app.errorhandler(ApiError)
+def _api_error(e):
+    return jsonify({"error": e.message, **e.extra}), e.status
+
+
+@app.errorhandler(413)
+def _too_large(_e):
+    return jsonify({"error": f"حجم الملف كبير جداً (الحد {MAX_UPLOAD / 1048576:g} ميغابايت)"}), 413
+
+
+@app.errorhandler(404)
+def _nf(_e):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "غير موجود"}), 404
+    if request.path.startswith("/static/"):
+        return "Not found", 404
+    return send_from_directory(STATIC_DIR, "index.html")
+
+
+@app.errorhandler(405)
+def _mna(_e):
+    return jsonify({"error": "الطريقة غير مسموحة"}), 405
+
+
+@app.errorhandler(Exception)
+def _unhandled(e):
+    from werkzeug.exceptions import HTTPException
+
+    if isinstance(e, HTTPException):
+        return jsonify({"error": e.description}), e.code
+    app.logger.exception("unhandled error")
+    return jsonify({"error": "حدث خطأ غير متوقع في الخادم"}), 500
+
+
+# ------------------------------------------------------------------ أدوات
+_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_MARKS = re.compile("[ً-ٰٟـ]")
+
+
+def now_iso():
+    n = dt.datetime.now(dt.timezone.utc)
+    return n.strftime("%Y-%m-%dT%H:%M:%S.") + f"{n.microsecond // 1000:03d}Z"
+
+
+def fmt_local(iso):
+    if not iso:
+        return ""
+    try:
+        d = dt.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        return d.astimezone(LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return iso
+
+
+def norm_name(s):
+    s = unicodedata.normalize("NFKC", s or "")
+    s = _MARKS.sub("", s)
+    s = re.sub("[أإآٱ]", "ا", s)
+    s = s.replace("ى", "ي").replace("ة", "ه")
+    s = re.sub(r"\s+", " ", s).strip().lower()
+    return s
+
+
+def clean(v, maxlen=120, label="القيمة", required=True):
+    v = re.sub(r"\s+", " ", str(v or "")).strip()
+    v = "".join(ch for ch in v if unicodedata.category(ch)[0] != "C")
+    if required and not v:
+        raise ApiError(f"{label} مطلوب")
+    if len(v) > maxlen:
+        raise ApiError(f"{label} طويل جداً (الحد {maxlen} حرفاً)")
+    return v
+
+
+def to_int(v, label="القيمة", lo=None, hi=None):
+    try:
+        n = int(str(v).translate(_DIGITS).strip())
+    except (TypeError, ValueError):
+        raise ApiError(f"{label} غير صالح")
+    if (lo is not None and n < lo) or (hi is not None and n > hi):
+        raise ApiError(f"{label} خارج النطاق المسموح")
+    return n
+
+
+def body():
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+def like_escape(s):
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def check_password_rules(pw, username=""):
+    if not isinstance(pw, str) or len(pw) < 8:
+        raise ApiError("كلمة المرور يجب ألا تقل عن 8 أحرف")
+    if len(pw) > 128:
+        raise ApiError("كلمة المرور طويلة جداً")
+    if username and pw.lower() == username.lower():
+        raise ApiError("كلمة المرور يجب ألا تطابق اسم المستخدم")
+
+
+def pw_stamp(h):
+    return hashlib.sha256(h.encode()).hexdigest()[:16]
+
+
+def audit(action, entity="", entity_id="", details=None, username=None, user_id=None):
+    u = g.get("user")
+    if u is not None and username is None:
+        username, user_id = u["username"], u["id"]
+    db().execute(
+        "INSERT INTO audit_log(ts, user_id, username, action, entity, entity_id, details, ip) VALUES (?,?,?,?,?,?,?,?)",
+        (now_iso(), user_id, username or "-", action, entity, str(entity_id),
+         json.dumps(details, ensure_ascii=False) if details is not None else "",
+         request.remote_addr or ""),
+    )
+
+
+# ------------------------------------------------------------------ الجلسات والأمان
+@app.before_request
+def _security():
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_urlsafe(24)
+    if request.method not in ("GET", "HEAD", "OPTIONS") and request.path.startswith("/api/"):
+        sent = request.headers.get("X-CSRF-Token", "")
+        if not hmac.compare_digest(sent, session.get("csrf", "")):
+            raise ApiError("انتهت صلاحية الجلسة، حدّث الصفحة وحاول مرة أخرى", 403)
+
+
+@app.after_request
+def _headers(resp):
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "same-origin"
+    resp.headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=()"
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; "
+        "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    )
+    if PROD:
+        resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    if request.path.startswith("/api/") and "Cache-Control" not in resp.headers:
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+def current_user():
+    if "user" in g:
+        return g.user
+    u = None
+    uid = session.get("uid")
+    if uid:
+        row = db().execute("SELECT * FROM users WHERE id = ? AND active = 1", (uid,)).fetchone()
+        if row and hmac.compare_digest(session.get("pv", ""), pw_stamp(row["password_hash"])):
+            u = row
+        else:
+            session.pop("uid", None)
+    g.user = u
+    return u
+
+
+def login_required(f):
+    @wraps(f)
+    def w(*a, **k):
+        u = current_user()
+        if not u:
+            raise ApiError("يجب تسجيل الدخول", 401)
+        if u["must_change_password"] and request.endpoint not in ("api_password", "api_logout", "api_session"):
+            raise ApiError("يجب تغيير كلمة المرور أولاً", 403, must_change_password=True)
+        return f(*a, **k)
+    return w
+
+
+def abbot_required(f):
+    @wraps(f)
+    @login_required
+    def w(*a, **k):
+        if current_user()["role"] != "abbot":
+            raise ApiError("هذه العملية لمشرف الدير فقط", 403)
+        return f(*a, **k)
+    return w
+
+
+def user_line(u):
+    return db().execute("SELECT * FROM lines WHERE supervisor_id = ?", (u["id"],)).fetchone()
+
+
+def scope_sql(u, alias="m"):
+    """شرط تقييد الأعضاء حسب صلاحية المستخدم."""
+    if u["role"] == "abbot":
+        return "1=1", []
+    ln = user_line(u)
+    if not ln:
+        return "0=1", []
+    return f"{alias}.line_id = ?", [ln["id"]]
+
+
+def can_access_member(u, member):
+    if u["role"] == "abbot":
+        return True
+    ln = user_line(u)
+    return bool(ln and ln["id"] == member["line_id"])
+
+
+def user_public(u):
+    ln = user_line(u) if u["role"] == "line_supervisor" else None
+    return {
+        "id": u["id"], "username": u["username"], "role": u["role"], "full_name": u["full_name"],
+        "has_photo": bool(u["photo"]), "must_change_password": bool(u["must_change_password"]),
+        "line": {"id": ln["id"], "name": ln["name"], "region": ln["region"]} if ln else None,
+    }
+
+
+# ------------------------------------------------------------------ الصور
+def save_image(storage, max_side=600):
+    data = storage.read(MAX_UPLOAD + 1)
+    if not data:
+        raise ApiError("الملف فارغ")
+    if len(data) > MAX_UPLOAD:
+        raise ApiError(f"حجم الصورة كبير جداً (الحد {MAX_UPLOAD / 1048576:g} ميغابايت)")
+    try:
+        probe = Image.open(io.BytesIO(data))
+        if probe.format not in ALLOWED_IMG:
+            raise ApiError("نوع الصورة غير مدعوم (JPEG أو PNG أو WEBP)")
+        probe.verify()
+        im = Image.open(io.BytesIO(data))
+        im = ImageOps.exif_transpose(im)
+        if im.mode in ("RGBA", "LA", "P"):
+            im = im.convert("RGBA")
+            bg = Image.new("RGB", im.size, (255, 255, 255))
+            bg.paste(im, mask=im.split()[-1])
+            im = bg
+        else:
+            im = im.convert("RGB")
+        im.thumbnail((max_side, max_side))
+    except ApiError:
+        raise
+    except Exception:  # noqa: BLE001
+        raise ApiError("تعذّر قراءة الصورة، تأكد أنها صورة صالحة")
+    name = secrets.token_hex(16) + ".jpg"
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=86, optimize=True)
+    photo_put(name, buf.getvalue())
+    return name
+
+
+# تخزين الصور: ملفات في SQLite المحلية، أو جدول photos (BYTEA) في PostgreSQL فتُنسخ وتُستعاد مع القاعدة
+_PHOTO_RE = re.compile(r"[0-9a-f]{32}\.jpg")
+
+
+def photo_put(name, data):
+    if USE_PG:
+        db().execute("INSERT INTO photos(name, data) VALUES (?, ?)", (name, data))
+    else:
+        (UPLOAD_DIR / name).write_bytes(data)
+
+
+def photo_get(name):
+    if not name or not _PHOTO_RE.fullmatch(name):
+        return None
+    if USE_PG:
+        r = db().execute("SELECT data FROM photos WHERE name = ?", (name,)).fetchone()
+        return bytes(r["data"]) if r else None
+    try:
+        return (UPLOAD_DIR / name).read_bytes()
+    except OSError:
+        return None
+
+
+def remove_file(name):
+    if name and _PHOTO_RE.fullmatch(name):
+        try:
+            if USE_PG:
+                db().execute("DELETE FROM photos WHERE name = ?", (name,))
+            else:
+                (UPLOAD_DIR / name).unlink()
+        except (OSError, DB.Error):
+            pass
+
+
+def photo_response(name):
+    data = photo_get(name)
+    if data is None:
+        raise ApiError("لا توجد صورة", 404)
+    r = send_file(io.BytesIO(data), mimetype="image/jpeg", max_age=0)
+    r.headers["Cache-Control"] = "private, max-age=86400"
+    return r
+
+
+def thumb_data(name, size=220):
+    data = photo_get(name)
+    if data is None:
+        return None
+    try:
+        im = Image.open(io.BytesIO(data))
+        im.thumbnail((size, size))
+        b = io.BytesIO()
+        im.save(b, "JPEG", quality=80)
+        return "data:image/jpeg;base64," + base64.b64encode(b.getvalue()).decode()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+# ------------------------------------------------------------------ الصفحات
+@app.get("/")
+def index():
+    r = send_from_directory(STATIC_DIR, "index.html")
+    r.headers["Cache-Control"] = "no-cache"
+    return r
+
+
+@app.get("/healthz")
+def healthz():
+    try:
+        d = db()
+        if d.execute("SELECT COUNT(*) FROM events").fetchone()[0] != 6:
+            return jsonify({"status": "error", "reason": "schema_not_initialised"}), 503
+        return jsonify({"status": "ok", "db": DB.BACKEND})
+    except Exception:  # noqa: BLE001
+        return jsonify({"status": "error"}), 503
+
+
+@app.get("/sw.js")
+def sw():
+    r = send_from_directory(STATIC_DIR, "sw.js", mimetype="application/javascript")
+    r.headers["Cache-Control"] = "no-cache"
+    r.headers["Service-Worker-Allowed"] = "/"
+    return r
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    return send_from_directory(STATIC_DIR, "manifest.webmanifest", mimetype="application/manifest+json")
+
+
+@app.get("/api/logo")
+def logo():
+    row = db().execute("SELECT value FROM settings WHERE key = 'logo'").fetchone()
+    if row and photo_get(row["value"]) is not None:
+        return photo_response(row["value"])
+    return send_from_directory(STATIC_DIR / "img", "emblem.svg", mimetype="image/svg+xml")
+
+
+# ------------------------------------------------------------------ تسجيل الدخول
+def setting(key, default=""):
+    r = db().execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return r["value"] if r else default
+
+
+@app.get("/api/session")
+def api_session():
+    d = db()
+    u = current_user()
+    return jsonify({
+        "csrf": session["csrf"],
+        "setup_needed": d.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0,
+        "setup_code_required": bool(os.environ.get("DEIR_SETUP_CODE")),
+        "user": user_public(u) if u else None,
+        "monastery_name": setting("monastery_name", "الدير"),
+        "logo_v": setting("logo", "default"),
+    })
+
+
+@app.post("/api/setup")
+def api_setup():
+    data = body()
+    code = os.environ.get("DEIR_SETUP_CODE")
+    if code and not hmac.compare_digest(str(data.get("setup_code", "")), code):
+        raise ApiError("رمز الإعداد غير صحيح", 403)
+    username = clean(data.get("username"), 40, "اسم المستخدم")
+    if not re.fullmatch(r"[A-Za-z0-9_.\-]{3,40}", username):
+        raise ApiError("اسم المستخدم: 3 إلى 40 حرفاً إنجليزياً أو أرقاماً أو (_ . -)")
+    full_name = clean(data.get("full_name"), 120, "الاسم الكامل")
+    pw = data.get("password")
+    check_password_rules(pw, username)
+    with tx() as d:
+        d.lock("setup")
+        if d.execute("SELECT COUNT(*) FROM users").fetchone()[0] != 0:
+            raise ApiError("تم إعداد النظام مسبقاً", 409)
+        cur = d.execute(
+            "INSERT INTO users(username, password_hash, role, full_name) VALUES (?,?, 'abbot', ?)",
+            (username, generate_password_hash(pw), full_name))
+        d.execute("INSERT INTO audit_log(ts, user_id, username, action, entity, entity_id, ip) VALUES (?,?,?,?,?,?,?)",
+                  (now_iso(), cur.lastrowid, username, "setup.create_admin", "user", cur.lastrowid, request.remote_addr or ""))
+    return jsonify({"ok": True})
+
+
+_DUMMY_HASH = generate_password_hash("dummy-password-for-timing")
+
+
+def login_blocked(username, ip):
+    since = int(time.time()) - 600
+    d = db()
+    by_pair = d.execute("SELECT COUNT(*) FROM login_attempts WHERE ts > ? AND ok = 0 AND username = ? AND ip = ?",
+                        (since, username.lower(), ip)).fetchone()[0]
+    by_ip = d.execute("SELECT COUNT(*) FROM login_attempts WHERE ts > ? AND ok = 0 AND ip = ?", (since, ip)).fetchone()[0]
+    return by_pair >= 5 or by_ip >= 20
+
+
+@app.post("/api/login")
+def api_login():
+    data = body()
+    username = str(data.get("username", "")).strip()[:60]
+    pw = str(data.get("password", ""))[:200]
+    ip = request.remote_addr or ""
+    d = db()
+    if login_blocked(username, ip):
+        raise ApiError("محاولات كثيرة خاطئة. انتظر 10 دقائق ثم حاول مرة أخرى", 429)
+    row = d.execute("SELECT * FROM users WHERE lower(username) = lower(?) AND active = 1", (username,)).fetchone()
+    ok = check_password_hash(row["password_hash"] if row else _DUMMY_HASH, pw) and row is not None
+    d.execute("INSERT INTO login_attempts(username, ip, ts, ok) VALUES (?,?,?,?)", (username.lower(), ip, int(time.time()), int(ok)))
+    d.execute("DELETE FROM login_attempts WHERE ts < ?", (int(time.time()) - 86400,))
+    if not ok:
+        audit("login.failed", "user", "", {"username": username}, username=username or "-")
+        raise ApiError("اسم المستخدم أو كلمة المرور غير صحيحة", 401)
+    session.clear()
+    session.permanent = True
+    session["uid"] = row["id"]
+    session["pv"] = pw_stamp(row["password_hash"])
+    session["csrf"] = secrets.token_urlsafe(24)
+    g.user = row
+    audit("login.ok", "user", row["id"])
+    return jsonify({"ok": True, "csrf": session["csrf"], "user": user_public(row)})
+
+
+@app.post("/api/logout")
+def api_logout():
+    u = current_user()
+    if u:
+        audit("logout", "user", u["id"])
+    session.clear()
+    session["csrf"] = secrets.token_urlsafe(24)
+    return jsonify({"ok": True, "csrf": session["csrf"]})
+
+
+@app.post("/api/password")
+@login_required
+def api_password():
+    u = current_user()
+    data = body()
+    if not check_password_hash(u["password_hash"], str(data.get("old_password", ""))):
+        raise ApiError("كلمة المرور الحالية غير صحيحة", 403)
+    new = data.get("new_password")
+    check_password_rules(new, u["username"])
+    if new == data.get("old_password"):
+        raise ApiError("اختر كلمة مرور مختلفة عن الحالية")
+    h = generate_password_hash(new)
+    with tx() as d:
+        d.execute("UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?", (h, u["id"]))
+        audit("password.change", "user", u["id"])
+    session["pv"] = pw_stamp(h)
+    return jsonify({"ok": True})
+
+
+# ------------------------------------------------------------------ الإعدادات
+@app.put("/api/settings")
+@abbot_required
+def api_settings():
+    name = clean(body().get("monastery_name"), 80, "اسم الدير")
+    with tx() as d:
+        d.execute("INSERT INTO settings(key, value) VALUES ('monastery_name', ?) "
+                  "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (name,))
+        audit("settings.update", "settings", "monastery_name", {"monastery_name": name})
+    return jsonify({"ok": True, "monastery_name": name})
+
+
+@app.post("/api/settings/logo")
+@abbot_required
+def api_logo_upload():
+    f = request.files.get("logo")
+    if not f:
+        raise ApiError("اختر ملف الشعار")
+    new = save_image(f, 500)
+    old = setting("logo", "")
+    with tx() as d:
+        d.execute("INSERT INTO settings(key, value) VALUES ('logo', ?) "
+                  "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (new,))
+        audit("settings.logo", "settings", "logo")
+    remove_file(old)
+    return jsonify({"ok": True, "logo_v": new})
+
+
+# ------------------------------------------------------------------ مشرفو الخطوط والخطوط
+def line_rows(u):
+    sql = """SELECT l.id, l.name, l.region, l.supervisor_id, su.full_name AS supervisor_name, su.username AS supervisor_username,
+                    su.active AS supervisor_active, (su.photo IS NOT NULL) AS supervisor_has_photo,
+                    (SELECT COUNT(*) FROM members m WHERE m.line_id = l.id AND m.active = 1) AS members_count
+             FROM lines l LEFT JOIN users su ON su.id = l.supervisor_id"""
+    params = []
+    if u["role"] != "abbot":
+        sql += " WHERE l.supervisor_id = ?"
+        params.append(u["id"])
+    sql += " ORDER BY l.name"
+    return [dict(r) for r in db().execute(sql, params)]
+
+
+@app.get("/api/lines")
+@login_required
+def api_lines():
+    return jsonify({"lines": line_rows(current_user())})
+
+
+def username_check(username):
+    username = clean(username, 40, "اسم المستخدم")
+    if not re.fullmatch(r"[A-Za-z0-9_.\-]{3,40}", username):
+        raise ApiError("اسم المستخدم: 3 إلى 40 حرفاً إنجليزياً أو أرقاماً أو (_ . -)")
+    return username
+
+
+@app.post("/api/supervisors")
+@abbot_required
+def api_supervisor_create():
+    data = body()
+    username = username_check(data.get("username"))
+    full_name = clean(data.get("full_name"), 120, "اسم المشرف")
+    line_name = clean(data.get("line_name"), 80, "اسم الخط")
+    region = clean(data.get("region"), 80, "المنطقة")
+    pw = data.get("password")
+    check_password_rules(pw, username)
+    try:
+        with tx() as d:
+            cur = d.execute(
+                "INSERT INTO users(username, password_hash, role, full_name, must_change_password, created_by) "
+                "VALUES (?,?, 'line_supervisor', ?, 1, ?)",
+                (username, generate_password_hash(pw), full_name, current_user()["id"]))
+            uid = cur.lastrowid
+            lc = d.execute("INSERT INTO lines(name, region, supervisor_id) VALUES (?,?,?)", (line_name, region, uid))
+            audit("supervisor.create", "user", uid, {"username": username, "line": line_name, "line_id": lc.lastrowid})
+    except DB.IntegrityError as e:
+        msg = str(e)
+        if "users.username" in msg:
+            raise ApiError("اسم المستخدم مستخدم من قبل", 409)
+        if "lines.name" in msg:
+            raise ApiError("يوجد خط بنفس الاسم", 409)
+        raise
+    return jsonify({"ok": True, "id": uid, "line_id": lc.lastrowid}), 201
+
+
+@app.put("/api/supervisors/<int:uid>")
+@abbot_required
+def api_supervisor_update(uid):
+    data = body()
+    d = db()
+    sup = d.execute("SELECT * FROM users WHERE id = ? AND role = 'line_supervisor'", (uid,)).fetchone()
+    if not sup:
+        raise ApiError("المشرف غير موجود", 404)
+    ln = user_line(sup)
+    fields, changes = {}, {}
+    if "full_name" in data:
+        fields["full_name"] = clean(data["full_name"], 120, "اسم المشرف")
+    if "active" in data:
+        fields["active"] = 1 if data["active"] else 0
+    pw = data.get("new_password")
+    if pw:
+        check_password_rules(pw, sup["username"])
+        fields["password_hash"] = generate_password_hash(pw)
+        fields["must_change_password"] = 1
+    try:
+        with tx() as t:
+            if fields:
+                t.execute("UPDATE users SET " + ", ".join(f"{k} = ?" for k in fields) + " WHERE id = ?",
+                          [*fields.values(), uid])
+                changes = {k: ("***" if k == "password_hash" else v) for k, v in fields.items()}
+            if ln and ("line_name" in data or "region" in data):
+                nm = clean(data.get("line_name", ln["name"]), 80, "اسم الخط")
+                rg = clean(data.get("region", ln["region"]), 80, "المنطقة")
+                t.execute("UPDATE lines SET name = ?, region = ? WHERE id = ?", (nm, rg, ln["id"]))
+                changes.update({"line_name": nm, "region": rg})
+            audit("supervisor.update", "user", uid, changes)
+    except DB.IntegrityError:
+        raise ApiError("يوجد خط بنفس الاسم", 409)
+    return jsonify({"ok": True})
+
+
+@app.post("/api/lines")
+@abbot_required
+def api_line_create():
+    data = body()
+    name = clean(data.get("name"), 80, "اسم الخط")
+    region = clean(data.get("region"), 80, "المنطقة")
+    try:
+        with tx() as d:
+            cur = d.execute("INSERT INTO lines(name, region) VALUES (?,?)", (name, region))
+            audit("line.create", "line", cur.lastrowid, {"name": name, "region": region})
+    except DB.IntegrityError:
+        raise ApiError("يوجد خط بنفس الاسم", 409)
+    return jsonify({"ok": True, "id": cur.lastrowid}), 201
+
+
+@app.put("/api/lines/<int:lid>")
+@abbot_required
+def api_line_update(lid):
+    data = body()
+    d = db()
+    ln = d.execute("SELECT * FROM lines WHERE id = ?", (lid,)).fetchone()
+    if not ln:
+        raise ApiError("الخط غير موجود", 404)
+    name = clean(data.get("name", ln["name"]), 80, "اسم الخط")
+    region = clean(data.get("region", ln["region"]), 80, "المنطقة")
+    sup = ln["supervisor_id"]
+    if "supervisor_id" in data:
+        sup = data["supervisor_id"] or None
+        if sup is not None:
+            sup = to_int(sup, "المشرف")
+            u = d.execute("SELECT id FROM users WHERE id = ? AND role = 'line_supervisor'", (sup,)).fetchone()
+            if not u:
+                raise ApiError("المشرف غير موجود", 404)
+    try:
+        with tx() as t:
+            t.execute("UPDATE lines SET name = ?, region = ?, supervisor_id = ? WHERE id = ?", (name, region, sup, lid))
+            audit("line.update", "line", lid, {"name": name, "region": region, "supervisor_id": sup})
+    except DB.IntegrityError as e:
+        if "supervisor_id" in str(e):
+            raise ApiError("هذا المشرف مسؤول عن خط آخر", 409)
+        raise ApiError("يوجد خط بنفس الاسم", 409)
+    return jsonify({"ok": True})
+
+
+@app.get("/api/supervisors")
+@abbot_required
+def api_supervisors():
+    rows = db().execute("""SELECT u.id, u.username, u.full_name, u.active, u.must_change_password, (u.photo IS NOT NULL) AS has_photo,
+                                  l.id AS line_id, l.name AS line_name, l.region
+                           FROM users u LEFT JOIN lines l ON l.supervisor_id = u.id
+                           WHERE u.role = 'line_supervisor' ORDER BY u.full_name""").fetchall()
+    return jsonify({"supervisors": [dict(r) for r in rows]})
+
+
+@app.put("/api/profile")
+@login_required
+def api_profile():
+    u = current_user()
+    data = body()
+    full_name = clean(data.get("full_name", u["full_name"]), 120, "الاسم")
+    try:
+        with tx() as d:
+            d.execute("UPDATE users SET full_name = ? WHERE id = ?", (full_name, u["id"]))
+            det = {"full_name": full_name}
+            ln = user_line(u)
+            if u["role"] == "line_supervisor" and ln and ("line_name" in data or "region" in data):
+                nm = clean(data.get("line_name", ln["name"]), 80, "اسم الخط")
+                rg = clean(data.get("region", ln["region"]), 80, "المنطقة")
+                d.execute("UPDATE lines SET name = ?, region = ? WHERE id = ?", (nm, rg, ln["id"]))
+                det.update({"line_name": nm, "region": rg})
+            audit("profile.update", "user", u["id"], det)
+    except DB.IntegrityError:
+        raise ApiError("يوجد خط بنفس الاسم", 409)
+    return jsonify({"ok": True})
+
+
+def set_user_photo(uid, storage):
+    d = db()
+    new = save_image(storage)
+    old = d.execute("SELECT photo FROM users WHERE id = ?", (uid,)).fetchone()["photo"]
+    with tx() as t:
+        t.execute("UPDATE users SET photo = ? WHERE id = ?", (new, uid))
+        audit("user.photo", "user", uid)
+    remove_file(old)
+
+
+@app.post("/api/profile/photo")
+@login_required
+def api_profile_photo():
+    f = request.files.get("photo")
+    if not f:
+        raise ApiError("اختر صورة")
+    set_user_photo(current_user()["id"], f)
+    return jsonify({"ok": True})
+
+
+@app.post("/api/supervisors/<int:uid>/photo")
+@abbot_required
+def api_supervisor_photo(uid):
+    if not db().execute("SELECT 1 FROM users WHERE id = ?", (uid,)).fetchone():
+        raise ApiError("المستخدم غير موجود", 404)
+    f = request.files.get("photo")
+    if not f:
+        raise ApiError("اختر صورة")
+    set_user_photo(uid, f)
+    return jsonify({"ok": True})
+
+
+@app.get("/api/users/<int:uid>/photo")
+@login_required
+def api_user_photo(uid):
+    u = current_user()
+    r = db().execute("SELECT id, photo, role FROM users WHERE id = ?", (uid,)).fetchone()
+    if not r:
+        raise ApiError("غير موجود", 404)
+    if u["role"] != "abbot" and u["id"] != uid:
+        raise ApiError("غير مسموح", 403)
+    return photo_response(r["photo"])
+
+
+# ------------------------------------------------------------------ الأعضاء
+def member_dict(r):
+    return {
+        "id": r["id"], "member_no": r["member_no"], "full_name": r["full_name"], "region": r["region"], "age": r["age"],
+        "line_id": r["line_id"], "line_name": r["line_name"], "supervisor_name": r["supervisor_name"],
+        "has_photo": bool(r["photo"]), "photo_v": r["updated_at"], "active": bool(r["active"]), "created_at": r["created_at"],
+    }
+
+
+MEMBER_SELECT = """SELECT m.*, l.name AS line_name, su.full_name AS supervisor_name
+                   FROM members m JOIN lines l ON l.id = m.line_id LEFT JOIN users su ON su.id = l.supervisor_id"""
+
+
+def get_member(mid):
+    r = db().execute(MEMBER_SELECT + " WHERE m.id = ?", (mid,)).fetchone()
+    if not r:
+        raise ApiError("العضو غير موجود", 404)
+    if not can_access_member(current_user(), r):
+        raise ApiError("ليس لديك صلاحية على هذا العضو", 403)
+    return r
+
+
+@app.get("/api/members")
+@login_required
+def api_members():
+    u = current_user()
+    sc, params = scope_sql(u)
+    where = [sc]
+    q = request.args.get("q", "").strip()
+    if q:
+        qd = q.translate(_DIGITS)
+        if qd.isdigit():
+            where.append("(CAST(m.member_no AS TEXT) LIKE ? ESCAPE '\\' OR m.name_norm LIKE ? ESCAPE '\\')")
+            params += [like_escape(qd) + "%", "%" + like_escape(norm_name(q)) + "%"]
+        else:
+            where.append("m.name_norm LIKE ? ESCAPE '\\'")
+            params.append("%" + like_escape(norm_name(q)) + "%")
+    if request.args.get("line_id"):
+        where.append("m.line_id = ?")
+        params.append(to_int(request.args["line_id"], "الخط"))
+    if request.args.get("region"):
+        where.append("m.region = ?")
+        params.append(request.args["region"])
+    status = request.args.get("status", "active")
+    if status == "active":
+        where.append("m.active = 1")
+    elif status == "inactive":
+        where.append("m.active = 0")
+    page = max(1, to_int(request.args.get("page", 1), "الصفحة"))
+    per = min(100, max(5, to_int(request.args.get("per", 25), "العدد")))
+    d = db()
+    total = d.execute("SELECT COUNT(*) FROM members m WHERE " + " AND ".join(where), params).fetchone()[0]
+    rows = d.execute(MEMBER_SELECT + " WHERE " + " AND ".join(where) + " ORDER BY m.full_name LIMIT ? OFFSET ?",
+                     [*params, per, (page - 1) * per]).fetchall()
+    return jsonify({"items": [member_dict(r) for r in rows], "total": total, "page": page, "per": per})
+
+
+@app.get("/api/regions")
+@login_required
+def api_regions():
+    sc, params = scope_sql(current_user())
+    rows = db().execute(f"SELECT DISTINCT m.region FROM members m WHERE {sc} AND m.active = 1 ORDER BY m.region", params).fetchall()
+    return jsonify({"regions": [r["region"] for r in rows]})
+
+
+@app.get("/api/members/<int:mid>")
+@login_required
+def api_member(mid):
+    return jsonify({"member": member_dict(get_member(mid))})
+
+
+def parse_member_form(u, existing=None):
+    f = request.form
+    full_name = clean(f.get("full_name"), 120, "الاسم الكامل")
+    if len(full_name.split(" ")) < 2:
+        raise ApiError("اكتب الاسم الكامل (اسمان على الأقل)")
+    region = clean(f.get("region"), 80, "المنطقة")
+    age = to_int(f.get("age"), "العمر", 1, 120)
+    if u["role"] == "abbot":
+        line_id = to_int(f.get("line_id", existing["line_id"] if existing else ""), "الخط")
+        if not db().execute("SELECT 1 FROM lines WHERE id = ?", (line_id,)).fetchone():
+            raise ApiError("الخط غير موجود", 404)
+    else:
+        ln = user_line(u)
+        if not ln:
+            raise ApiError("حسابك غير مرتبط بخط", 403)
+        if f.get("line_id") and to_int(f.get("line_id"), "الخط") != ln["id"]:
+            raise ApiError("لا يمكنك التسجيل أو النقل إلى خط آخر", 403)
+        line_id = ln["id"]
+    return full_name, region, age, line_id
+
+
+def find_duplicates(u, name_norm, exclude_id=None):
+    rows = db().execute(
+        "SELECT m.id, m.member_no, m.full_name, m.age, m.line_id, l.name AS line_name FROM members m "
+        "JOIN lines l ON l.id = m.line_id WHERE m.name_norm = ? AND m.active = 1 AND m.id <> ?",
+        (name_norm, exclude_id or 0)).fetchall()
+    out = []
+    for r in rows:
+        if can_access_member(u, r):
+            out.append({"member_no": r["member_no"], "full_name": r["full_name"], "age": r["age"], "line_name": r["line_name"]})
+        else:
+            out.append({"member_no": None, "full_name": None, "age": None, "line_name": "خط آخر"})
+    return out
+
+
+@app.post("/api/members")
+@login_required
+def api_member_create():
+    u = current_user()
+    full_name, region, age, line_id = parse_member_form(u)
+    nn = norm_name(full_name)
+    force = request.form.get("force") == "1"
+    dups = find_duplicates(u, nn)
+    if dups and not force:
+        raise ApiError("يوجد شخص مسجّل بنفس الاسم. هل تريد المتابعة؟", 409, code="duplicate", matches=dups)
+    photo = save_image(request.files["photo"]) if request.files.get("photo") else None
+    try:
+        with tx() as d:
+            d.lock("member_no")  # يسلسل توليد رقم العضوية بين نسخ الخادم المتعددة (PostgreSQL)
+            last = d.execute("SELECT MAX(member_no) FROM members").fetchone()[0]
+            no = (last + 1) if last else FIRST_MEMBER_NO
+            token = secrets.token_urlsafe(9)
+            cur = d.execute(
+                "INSERT INTO members(member_no, qr_token, full_name, name_norm, region, age, photo, line_id, created_at, created_by, updated_at, updated_by) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (no, token, full_name, nn, region, age, photo, line_id, now_iso(), u["id"], now_iso(), u["id"]))
+            audit("member.create", "member", cur.lastrowid,
+                  {"member_no": no, "full_name": full_name, "line_id": line_id, "forced_duplicate": bool(dups)})
+    except Exception:
+        remove_file(photo)
+        raise
+    return jsonify({"ok": True, "member": member_dict(get_member(cur.lastrowid))}), 201
+
+
+@app.put("/api/members/<int:mid>")
+@login_required
+def api_member_update(mid):
+    u = current_user()
+    old = get_member(mid)
+    full_name, region, age, line_id = parse_member_form(u, old)
+    nn = norm_name(full_name)
+    if nn != old["name_norm"] and request.form.get("force") != "1":
+        dups = find_duplicates(u, nn, mid)
+        if dups:
+            raise ApiError("يوجد شخص مسجّل بنفس الاسم. هل تريد المتابعة؟", 409, code="duplicate", matches=dups)
+    photo = old["photo"]
+    new_photo = save_image(request.files["photo"]) if request.files.get("photo") else None
+    changes = {k: v for k, v in {"full_name": full_name, "region": region, "age": age, "line_id": line_id}.items()
+               if v != old[k]}
+    if new_photo:
+        changes["photo"] = "updated"
+    try:
+        with tx() as d:
+            d.execute("UPDATE members SET full_name=?, name_norm=?, region=?, age=?, line_id=?, photo=?, updated_at=?, updated_by=? WHERE id=?",
+                      (full_name, nn, region, age, line_id, new_photo or photo, now_iso(), u["id"], mid))
+            audit("member.update", "member", mid, changes)
+    except Exception:
+        remove_file(new_photo)
+        raise
+    if new_photo:
+        remove_file(photo)
+    return jsonify({"ok": True, "member": member_dict(get_member(mid))})
+
+
+@app.post("/api/members/<int:mid>/active")
+@abbot_required
+def api_member_active(mid):
+    m = get_member(mid)
+    val = 1 if body().get("active") else 0
+    with tx() as d:
+        d.execute("UPDATE members SET active = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+                  (val, now_iso(), current_user()["id"], mid))
+        audit("member.activate" if val else "member.deactivate", "member", mid, {"member_no": m["member_no"]})
+    return jsonify({"ok": True})
+
+
+@app.get("/api/members/<int:mid>/attendance")
+@login_required
+def api_member_attendance(mid):
+    get_member(mid)
+    rows = db().execute(
+        "SELECT e.id, e.name, a.scanned_at, a.scanned_by_name, a.method FROM events e "
+        "LEFT JOIN attendance a ON a.event_id = e.id AND a.member_id = ? ORDER BY e.id", (mid,)).fetchall()
+    return jsonify({"events": [dict(r) for r in rows]})
+
+
+@app.get("/api/members/<int:mid>/photo")
+@login_required
+def api_member_photo(mid):
+    return photo_response(get_member(mid)["photo"])
+
+
+@app.get("/api/cards")
+@login_required
+def api_cards():
+    u = current_user()
+    sc, params = scope_sql(u)
+    where = [sc, "m.active = 1"]
+    if request.args.get("ids"):
+        ids = [to_int(x, "المعرّف") for x in request.args["ids"].split(",") if x.strip()][:500]
+        if not ids:
+            raise ApiError("لا توجد بطاقات للطباعة")
+        where.append("m.id IN (" + ",".join("?" * len(ids)) + ")")
+        params += ids
+    elif request.args.get("line_id"):
+        where.append("m.line_id = ?")
+        params.append(to_int(request.args["line_id"], "الخط"))
+    else:
+        raise ApiError("حدد الأعضاء أو الخط")
+    rows = db().execute(MEMBER_SELECT + " WHERE " + " AND ".join(where) + " ORDER BY l.name, m.full_name LIMIT 1000", params).fetchall()
+    if not rows:
+        raise ApiError("لا توجد بطاقات مطابقة ضمن صلاحياتك", 404)
+    with tx():
+        audit("cards.print", "member", "", {"count": len(rows)})
+    return jsonify({
+        "monastery_name": setting("monastery_name", "الدير"), "logo_v": setting("logo", "default"),
+        "cards": [{**member_dict(r), "qr": f"DEIR1.{r['member_no']}.{r['qr_token']}"} for r in rows],
+    })
+
+
+# ------------------------------------------------------------------ المناسبات
+def event_dict(r):
+    return {"id": r["id"], "name": r["name"], "event_date": r["event_date"], "is_open": bool(r["is_open"]), "notes": r["notes"]}
+
+
+@app.get("/api/events")
+@login_required
+def api_events():
+    rows = db().execute("SELECT * FROM events ORDER BY id").fetchall()
+    return jsonify({"events": [event_dict(r) for r in rows]})
+
+
+@app.put("/api/events/<int:eid>")
+@abbot_required
+def api_event_update(eid):
+    data = body()
+    d = db()
+    ev = d.execute("SELECT * FROM events WHERE id = ?", (eid,)).fetchone()
+    if not ev:
+        raise ApiError("المناسبة غير موجودة", 404)
+    if "name" in data and data["name"] != ev["name"]:
+        raise ApiError("لا يمكن تغيير أسماء المناسبات الست", 403)
+    date = ev["event_date"]
+    if "event_date" in data:
+        date = (data["event_date"] or "").strip() or None
+        if date:
+            try:
+                dt.date.fromisoformat(date)
+            except ValueError:
+                raise ApiError("تاريخ غير صالح")
+    is_open = ev["is_open"] if "is_open" not in data else (1 if data["is_open"] else 0)
+    notes = ev["notes"] if "notes" not in data else clean(data["notes"], 300, "الملاحظات", required=False)
+    with tx() as t:
+        t.execute("UPDATE events SET event_date=?, is_open=?, notes=?, updated_at=?, updated_by=? WHERE id=?",
+                  (date, is_open, notes, now_iso(), current_user()["id"], eid))
+        audit("event.update", "event", eid, {"event_date": date, "is_open": is_open, "notes": notes})
+    return jsonify({"ok": True})
+
+
+# ------------------------------------------------------------------ الحضور
+_manual_hits = {}
+QR_RE = re.compile(r"^DEIR1\.(\d{1,12})\.([A-Za-z0-9_\-]{8,40})$")
+OP_RE = re.compile(r"^[0-9A-Za-z\-]{16,64}$")
+
+
+def _person(member):
+    return {"id": member["id"], "member_no": member["member_no"], "full_name": member["full_name"],
+            "region": member["region"], "line_name": member["line_name"], "photo": thumb_data(member["photo"])}
+
+
+def _scan_reply(status, member, ev, first, extra=None):
+    out = {"status": status, "message": "تم تسجيل الحضور" if status == "ok" else "سبق تسجيل الحضور",
+           "member": _person(member), "event": {"id": ev["id"], "name": ev["name"]},
+           "first": {"at": first["scanned_at"], "by": first["scanned_by_name"]}}
+    out.update(extra or {})
+    return jsonify(out)
+
+
+def _replay(op_id, u):
+    """عملية أُرسلت سابقاً (إعادة إرسال بعد انقطاع): نعيد نتيجتها دون تسجيل جديد."""
+    d = db()
+    prev = d.execute("SELECT * FROM attendance_scans WHERE op_id = ?", (op_id,)).fetchone()
+    if not prev:
+        return None
+    if prev["scanned_by"] != u["id"]:
+        raise ApiError("معرّف العملية مستخدم من حساب آخر", 409)
+    member = d.execute(MEMBER_SELECT + " WHERE m.id = ?", (prev["member_id"],)).fetchone()
+    ev = d.execute("SELECT * FROM events WHERE id = ?", (prev["event_id"],)).fetchone()
+    cur = d.execute("SELECT scanned_at, scanned_by_name FROM attendance WHERE event_id = ? AND member_id = ?",
+                    (prev["event_id"], prev["member_id"])).fetchone() or prev
+    return _scan_reply("duplicate" if prev["result"] == "duplicate" else "ok", member, ev, cur, {"replayed": True})
+
+
+@app.post("/api/attendance/scan")
+@login_required
+def api_scan():
+    u = current_user()
+    data = body()
+    eid = to_int(data.get("event_id"), "المناسبة", 1, 6)
+    method = data.get("method", "qr")
+    code = str(data.get("code", "")).strip()[:100]
+    op_id = data.get("op_id")
+    if op_id is not None and not (isinstance(op_id, str) and OP_RE.match(op_id)):
+        raise ApiError("معرّف العملية غير صالح")
+    d = db()
+
+    def fail(msg, status=400, **extra):
+        if method == "manual":  # حتى المحاولات الفاشلة تُوثَّق
+            audit("attendance.manual_failed", "attendance", "", {"event_id": eid, "input": code[:30], "reason": extra.get("code") or msg})
+        raise ApiError(msg, status, **extra)
+
+    ev = d.execute("SELECT * FROM events WHERE id = ?", (eid,)).fetchone()
+    if not ev:
+        raise ApiError("المناسبة غير موجودة", 404)
+    if op_id:
+        r = _replay(op_id, u)
+        if r:
+            return r
+    if method == "qr":
+        m = QR_RE.match(code)
+        if not m:
+            fail("هذا الرمز ليس بطاقة عضوية صالحة", 400, code="invalid_card")
+        member = d.execute(MEMBER_SELECT + " WHERE m.member_no = ?", (int(m.group(1)),)).fetchone()
+        if not member or not hmac.compare_digest(member["qr_token"], m.group(2)):
+            fail("بطاقة غير صالحة أو غير معروفة", 404, code="invalid_card")
+    elif method == "manual":
+        # حد المحاولات محسوب من سجل العمليات (لا ذاكرة محلية) فيصلح مع نسخ خادم متعددة
+        cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        recent = d.execute("SELECT COUNT(*) FROM audit_log WHERE user_id = ? AND action LIKE 'attendance.manual%' AND ts > ?",
+                           (u["id"], cutoff)).fetchone()[0]
+        if recent >= 40:
+            fail("محاولات إدخال يدوي كثيرة، انتظر دقيقة", 429, code="rate_limited")
+        no = to_int(code, "رقم العضوية", 0, 10**12)
+        member = d.execute(MEMBER_SELECT + " WHERE m.member_no = ?", (no,)).fetchone()
+        if not member:
+            fail("لا يوجد عضو بهذا الرقم", 404, code="not_found")
+    else:
+        raise ApiError("طريقة غير معروفة")
+    if not member["active"]:
+        fail("هذا العضو معطّل ولا يمكن تسجيل حضوره", 409, code="inactive")
+
+    scanned_at, offline = now_iso(), 0
+    ots = data.get("offline_ts")
+    if ots:
+        try:
+            t = float(ots) / 1000.0
+            if time.time() - 7 * 86400 <= t <= time.time() + 300:
+                scanned_at = dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+                offline = 1
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+    if not ev["is_open"]:
+        # مسح دون اتصال تم قبل إغلاق المناسبة يُقبل؛ غير ذلك يُرفض
+        if not (offline and ev["updated_at"] and scanned_at <= ev["updated_at"]):
+            fail("تسجيل الحضور مغلق لهذه المناسبة", 409, code="closed")
+
+    received = now_iso()
+    try:
+        with tx() as t:
+            t.lock(f"att:{eid}:{member['id']}")  # يسلسل مسحين متزامنين لنفس العضو والمناسبة
+            existing = t.execute("SELECT * FROM attendance WHERE event_id = ? AND member_id = ?", (eid, member["id"])).fetchone()
+            superseded = None
+            if existing is None:
+                result = "recorded"
+            elif offline and scanned_at < existing["scanned_at"]:
+                # هذا المسح أقدم (جوال آخر مزامن متأخراً): نحتفظ بأقدم وقت حضور فعلي
+                superseded = dict(existing)
+                t.execute("DELETE FROM attendance WHERE id = ?", (existing["id"],))
+                result = "superseded"
+            else:
+                result = "duplicate"
+            if result != "duplicate":
+                cur = t.execute(
+                    "INSERT INTO attendance(event_id, member_id, scanned_at, scanned_by, scanned_by_name, method, offline) VALUES (?,?,?,?,?,?,?)",
+                    (eid, member["id"], scanned_at, u["id"], u["full_name"], method, offline))
+                att_id = cur.lastrowid
+            else:
+                att_id = existing["id"]
+            t.execute(
+                "INSERT INTO attendance_scans(op_id, event_id, member_id, scanned_at, received_at, scanned_by, scanned_by_name, method, offline, result) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (op_id, eid, member["id"], scanned_at, received, u["id"], u["full_name"], method, offline, result))
+            det = {"event_id": eid, "event": ev["name"], "member_no": member["member_no"], "member": member["full_name"],
+                   "method": method, "offline": offline, "scanned_at": scanned_at, "result": result}
+            if method == "manual":
+                audit("attendance.manual" if result != "duplicate" else "attendance.manual_duplicate", "attendance", att_id, det)
+            elif result != "duplicate":
+                audit("attendance.record", "attendance", att_id, det)
+            if superseded:
+                audit("attendance.superseded", "attendance", att_id,
+                      {**det, "earlier_replaced": {"at": superseded["scanned_at"], "by": superseded["scanned_by_name"], "method": superseded["method"]}})
+    except DB.IntegrityError:
+        if op_id:  # سباق: وصلت العملية نفسها مرتين في آن واحد
+            r = _replay(op_id, u)
+            if r:
+                return r
+        raise
+    if result == "duplicate":
+        return _scan_reply("duplicate", member, ev, existing)
+    return _scan_reply("ok", member, ev, {"scanned_at": scanned_at, "scanned_by_name": u["full_name"]},
+                       {"superseded_earlier": True} if superseded else None)
+
+
+@app.delete("/api/attendance/<int:aid>")
+@abbot_required
+def api_attendance_delete(aid):
+    d = db()
+    r = d.execute("SELECT a.*, m.member_no FROM attendance a JOIN members m ON m.id = a.member_id WHERE a.id = ?", (aid,)).fetchone()
+    if not r:
+        raise ApiError("السجل غير موجود", 404)
+    with tx() as t:
+        t.execute("DELETE FROM attendance WHERE id = ?", (aid,))
+        audit("attendance.delete", "attendance", aid, {"event_id": r["event_id"], "member_no": r["member_no"],
+                                                       "was_scanned_by": r["scanned_by_name"], "was_at": r["scanned_at"]})
+    return jsonify({"ok": True})
+
+
+# ------------------------------------------------------------------ الإحصائيات والتقارير
+@app.get("/api/stats")
+@login_required
+def api_stats():
+    u = current_user()
+    d = db()
+    sc, params = scope_sql(u)
+    members_total = d.execute(f"SELECT COUNT(*) FROM members m WHERE m.active = 1 AND {sc}", params).fetchone()[0]
+    per_line = [dict(r) for r in d.execute(
+        f"""SELECT l.id, l.name, l.region, su.full_name AS supervisor_name, COUNT(m.id) AS members
+            FROM lines l LEFT JOIN users su ON su.id = l.supervisor_id
+            LEFT JOIN members m ON m.line_id = l.id AND m.active = 1
+            {'' if u['role'] == 'abbot' else 'WHERE l.supervisor_id = ' + str(int(u['id']))}
+            GROUP BY l.id, l.name, l.region, su.full_name ORDER BY l.name""")]
+    per_event = []
+    for e in d.execute("SELECT * FROM events ORDER BY id"):
+        present = d.execute(
+            f"SELECT COUNT(*) FROM attendance a JOIN members m ON m.id = a.member_id WHERE a.event_id = ? AND m.active = 1 AND {sc}",
+            [e["id"], *params]).fetchone()[0]
+        per_event.append({"id": e["id"], "name": e["name"], "event_date": e["event_date"], "is_open": bool(e["is_open"]),
+                          "present": present, "absent": max(0, members_total - present),
+                          "rate": round(100.0 * present / members_total, 1) if members_total else 0})
+    out = {"members_total": members_total, "per_line": per_line, "per_event": per_event, "scope": u["role"]}
+    if u["role"] == "abbot":
+        out["supervisors_total"] = d.execute("SELECT COUNT(*) FROM users WHERE role = 'line_supervisor' AND active = 1").fetchone()[0]
+        out["lines_total"] = d.execute("SELECT COUNT(*) FROM lines").fetchone()[0]
+    return jsonify(out)
+
+
+def resolve_line_scope(u, line_id):
+    """يعيد معرّف الخط المسموح للتقرير (الخط الخاص بالمشرف دائماً)."""
+    if u["role"] == "abbot":
+        return int(line_id) if line_id else None
+    ln = user_line(u)
+    if not ln:
+        raise ApiError("حسابك غير مرتبط بخط", 403)
+    if line_id and int(line_id) != ln["id"]:
+        raise ApiError("ليس لديك صلاحية على هذا الخط", 403)
+    return ln["id"]
+
+
+def event_report(u, eid, line_id):
+    d = db()
+    ev = d.execute("SELECT * FROM events WHERE id = ?", (eid,)).fetchone()
+    if not ev:
+        raise ApiError("المناسبة غير موجودة", 404)
+    lid = resolve_line_scope(u, line_id)
+    where, params = ["m.active = 1"], []
+    sc, sp = scope_sql(u)
+    where.append(sc)
+    params += sp
+    if lid:
+        where.append("m.line_id = ?")
+        params.append(lid)
+    rows = d.execute(
+        f"""SELECT m.id, m.member_no, m.full_name, m.region, l.name AS line_name,
+                   a.id AS att_id, a.scanned_at, a.scanned_by_name, a.method
+            FROM members m JOIN lines l ON l.id = m.line_id
+            LEFT JOIN attendance a ON a.member_id = m.id AND a.event_id = ?
+            WHERE {' AND '.join(where)} ORDER BY (a.id IS NULL), l.name, m.full_name""", [eid, *params]).fetchall()
+    items = [dict(r) for r in rows]
+    present = sum(1 for r in items if r["att_id"])
+    total = len(items)
+    return {"event": event_dict(ev), "line_id": lid, "items": items,
+            "totals": {"total": total, "present": present, "absent": total - present,
+                       "rate": round(100.0 * present / total, 1) if total else 0}}
+
+
+def line_report(u, lid):
+    d = db()
+    lid = resolve_line_scope(u, lid)
+    if not lid:
+        raise ApiError("حدد الخط")
+    ln = d.execute("SELECT l.*, su.full_name AS supervisor_name FROM lines l LEFT JOIN users su ON su.id = l.supervisor_id WHERE l.id = ?",
+                   (lid,)).fetchone()
+    if not ln:
+        raise ApiError("الخط غير موجود", 404)
+    events = [event_dict(e) for e in d.execute("SELECT * FROM events ORDER BY id")]
+    members = [dict(r) for r in d.execute(
+        "SELECT id, member_no, full_name, region, age FROM members WHERE line_id = ? AND active = 1 ORDER BY full_name", (lid,))]
+    att = {}
+    for r in d.execute("SELECT a.member_id, a.event_id, a.scanned_at FROM attendance a JOIN members m ON m.id = a.member_id WHERE m.line_id = ?", (lid,)):
+        att[(r["member_id"], r["event_id"])] = r["scanned_at"]
+    for m in members:
+        m["events"] = {e["id"]: att.get((m["id"], e["id"])) for e in events}
+        m["count"] = sum(1 for v in m["events"].values() if v)
+    return {"line": {"id": ln["id"], "name": ln["name"], "region": ln["region"], "supervisor_name": ln["supervisor_name"]},
+            "events": events, "members": members}
+
+
+def summary_report(u):
+    d = db()
+    events = [event_dict(e) for e in d.execute("SELECT * FROM events ORDER BY id")]
+    lines = [dict(r) for r in d.execute(
+        """SELECT l.id, l.name, l.region, su.full_name AS supervisor_name,
+                  (SELECT COUNT(*) FROM members m WHERE m.line_id = l.id AND m.active = 1) AS members
+           FROM lines l LEFT JOIN users su ON su.id = l.supervisor_id ORDER BY l.name""")]
+    if u["role"] != "abbot":
+        ln = user_line(u)
+        lines = [x for x in lines if ln and x["id"] == ln["id"]]
+    cnt = {}
+    for r in d.execute("SELECT m.line_id, a.event_id, COUNT(*) AS c FROM attendance a JOIN members m ON m.id = a.member_id WHERE m.active = 1 GROUP BY m.line_id, a.event_id"):
+        cnt[(r["line_id"], r["event_id"])] = r["c"]
+    for x in lines:
+        x["events"] = {e["id"]: cnt.get((x["id"], e["id"]), 0) for e in events}
+    return {"events": events, "lines": lines}
+
+
+@app.get("/api/reports/event/<int:eid>")
+@login_required
+def api_report_event(eid):
+    return jsonify(event_report(current_user(), eid, request.args.get("line_id")))
+
+
+@app.get("/api/reports/line/<int:lid>")
+@login_required
+def api_report_line(lid):
+    return jsonify(line_report(current_user(), lid))
+
+
+@app.get("/api/reports/summary")
+@login_required
+def api_report_summary():
+    return jsonify(summary_report(current_user()))
+
+
+# ------------------------------------------------------------------ التصدير
+GOLD_HEX = "B5882A"
+_thin = Side(style="thin", color="E0D3AA")
+
+
+def _xlsx(sheets, filename):
+    """sheets: قائمة (اسم الورقة، عناوين الأعمدة، الصفوف، أسطر علوية)."""
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for name, headers, rows, top in sheets:
+        ws = wb.create_sheet(re.sub(r"[\[\]\*\?/\\:]", " ", name)[:31])
+        ws.sheet_view.rightToLeft = True
+        r = 1
+        for line in top:
+            c = ws.cell(row=r, column=1, value=line)
+            c.font = Font(name="Tajawal", bold=(r == 1), size=13 if r == 1 else 11, color="5A4A1E")
+            r += 1
+        r += 1 if top else 0
+        hr = r
+        for ci, h in enumerate(headers, 1):
+            c = ws.cell(row=hr, column=ci, value=h)
+            c.font = Font(bold=True, color="FFFFFF")
+            c.fill = PatternFill("solid", fgColor=GOLD_HEX)
+            c.alignment = Alignment(horizontal="center", vertical="center")
+            c.border = Border(top=_thin, bottom=_thin, left=_thin, right=_thin)
+        for ri, row in enumerate(rows, hr + 1):
+            for ci, v in enumerate(row, 1):
+                c = ws.cell(row=ri, column=ci)
+                c.value = v
+                if isinstance(v, str):
+                    c.data_type = "s"  # لا تُفسَّر النصوص كمعادلات
+                c.alignment = Alignment(horizontal="center" if ci > 2 else "right", vertical="center")
+                c.border = Border(top=_thin, bottom=_thin, left=_thin, right=_thin)
+                if (ri - hr) % 2 == 0:
+                    c.fill = PatternFill("solid", fgColor="FBF6E6")
+        for ci, h in enumerate(headers, 1):
+            width = max([len(str(h))] + [len(str(rw[ci - 1])) for rw in rows if ci - 1 < len(rw)]) + 4
+            ws.column_dimensions[openpyxl.utils.get_column_letter(ci)].width = min(max(width, 10), 45)
+        ws.freeze_panes = ws.cell(row=hr + 1, column=1)
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return send_file(buf, as_attachment=True, download_name=filename,
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+def _pdf(title, subtitle, columns, rows, filename, summary=None):
+    data = pdfgen.table_pdf(title, subtitle, columns, rows, footer_note=setting("monastery_name", "الدير"), summary_lines=summary)
+    return send_file(io.BytesIO(data), as_attachment=True, download_name=filename, mimetype="application/pdf")
+
+
+def _stamp():
+    return dt.datetime.now(LOCAL_TZ).strftime("%Y-%m-%d_%H%M")
+
+
+def event_table(rep):
+    headers = ["م", "رقم العضوية", "الاسم", "المنطقة", "الخط", "الحالة", "وقت الحضور", "سجّله", "الطريقة"]
+    rows = []
+    for i, r in enumerate(rep["items"], 1):
+        rows.append([i, r["member_no"], r["full_name"], r["region"], r["line_name"],
+                     "حاضر" if r["att_id"] else "غائب", fmt_local(r["scanned_at"]), r["scanned_by_name"] or "",
+                     {"qr": "QR", "manual": "يدوي"}.get(r["method"], "")])
+    return headers, rows
+
+
+@app.get("/api/export/event/<int:eid>.<fmt>")
+@login_required
+def api_export_event(eid, fmt):
+    rep = event_report(current_user(), eid, request.args.get("line_id"))
+    headers, rows = event_table(rep)
+    t = rep["totals"]
+    title = f"كشف حضور: {rep['event']['name']}"
+    sub = [f"المنشأ: {fmt_local(now_iso())}"]
+    summ = [f"الإجمالي {t['total']}  |  الحاضرون {t['present']}  |  الغائبون {t['absent']}  |  نسبة الحضور {t['rate']}%"]
+    audit_export("event", eid, fmt)
+    name = f"attendance_event{eid}_{_stamp()}"
+    if fmt == "xlsx":
+        return _xlsx([("كشف الحضور", headers, rows, [title, *summ, *sub])], name + ".xlsx")
+    if fmt == "pdf":
+        cols = [(headers[0], 0.5, "center"), (headers[1], 1.2, "center"), (headers[2], 3, "right"), (headers[3], 1.6, "right"),
+                (headers[4], 1.6, "right"), (headers[5], 1, "center"), (headers[6], 1.7, "center"), (headers[7], 2, "right"), (headers[8], 1, "center")]
+        return _pdf(title, sub, cols, rows, name + ".pdf", summ)
+    raise ApiError("صيغة غير مدعومة", 404)
+
+
+@app.get("/api/export/line/<int:lid>.<fmt>")
+@login_required
+def api_export_line(lid, fmt):
+    rep = line_report(current_user(), lid)
+    ev = rep["events"]
+    headers = ["م", "رقم العضوية", "الاسم", "المنطقة", "العمر", *[e["name"] for e in ev], "مرات الحضور"]
+    rows = []
+    for i, m in enumerate(rep["members"], 1):
+        rows.append([i, m["member_no"], m["full_name"], m["region"], m["age"],
+                     *["حاضر" if m["events"][e["id"]] else "-" for e in ev], m["count"]])
+    ln = rep["line"]
+    title = f"كشف الخط: {ln['name']}"
+    sub = [f"المنطقة: {ln['region']}   المشرف: {ln['supervisor_name'] or '-'}", f"المنشأ: {fmt_local(now_iso())}"]
+    audit_export("line", lid, fmt)
+    name = f"line{lid}_{_stamp()}"
+    if fmt == "xlsx":
+        return _xlsx([("كشف الخط", headers, rows, [title, *sub])], name + ".xlsx")
+    if fmt == "pdf":
+        cols = [(headers[0], 0.5, "center"), (headers[1], 1.2, "center"), (headers[2], 3, "right"), (headers[3], 1.5, "right"),
+                (headers[4], 0.7, "center"), *[(h, 1.1, "center") for h in headers[5:-1]], (headers[-1], 1, "center")]
+        return _pdf(title, sub, cols, rows, name + ".pdf")
+    raise ApiError("صيغة غير مدعومة", 404)
+
+
+@app.get("/api/export/summary.<fmt>")
+@login_required
+def api_export_summary(fmt):
+    rep = summary_report(current_user())
+    ev = rep["events"]
+    headers = ["الخط", "المشرف", "المنطقة", "عدد الأعضاء", *[e["name"] for e in ev]]
+    rows = [[x["name"], x["supervisor_name"] or "-", x["region"], x["members"],
+             *[f"{x['events'][e['id']]} / {x['members']}" for e in ev]] for x in rep["lines"]]
+    tot = sum(x["members"] for x in rep["lines"])
+    rows.append(["الإجمالي", "", "", tot, *[f"{sum(x['events'][e['id']] for x in rep['lines'])} / {tot}" for e in ev]])
+    title = "ملخص الحضور حسب الخط والمناسبة"
+    sub = [f"المنشأ: {fmt_local(now_iso())}"]
+    audit_export("summary", 0, fmt)
+    name = f"summary_{_stamp()}"
+    if fmt == "xlsx":
+        return _xlsx([("الملخص", headers, rows, [title, *sub])], name + ".xlsx")
+    if fmt == "pdf":
+        cols = [(headers[0], 2, "right"), (headers[1], 2, "right"), (headers[2], 1.5, "right"), (headers[3], 1, "center"),
+                *[(h, 1.3, "center") for h in headers[4:]]]
+        return _pdf(title, sub, cols, rows, name + ".pdf")
+    raise ApiError("صيغة غير مدعومة", 404)
+
+
+def audit_export(kind, ident, fmt):
+    with tx():
+        audit("export", kind, ident, {"format": fmt})
+
+
+# ------------------------------------------------------------------ سجل العمليات
+@app.get("/api/audit")
+@abbot_required
+def api_audit():
+    page = max(1, to_int(request.args.get("page", 1), "الصفحة"))
+    per = 50
+    d = db()
+    where, params = [], []
+    if request.args.get("action"):
+        where.append("action = ?")
+        params.append(request.args["action"][:60])
+    if request.args.get("q"):
+        where.append("(lower(username) LIKE lower(?) ESCAPE '\\' OR lower(action) LIKE lower(?) ESCAPE '\\' OR lower(details) LIKE lower(?) ESCAPE '\\')")
+        s = "%" + like_escape(request.args["q"][:60]) + "%"
+        params += [s, s, s]
+    w = (" WHERE " + " AND ".join(where)) if where else ""
+    total = d.execute("SELECT COUNT(*) FROM audit_log" + w, params).fetchone()[0]
+    rows = d.execute("SELECT * FROM audit_log" + w + " ORDER BY id DESC LIMIT ? OFFSET ?", [*params, per, (page - 1) * per]).fetchall()
+    return jsonify({"items": [dict(r) for r in rows], "total": total, "page": page, "per": per})
+
+
+# ------------------------------------------------------------------ النسخ الاحتياطي
+@app.get("/api/backups")
+@abbot_required
+def api_backups():
+    if USE_PG:
+        return jsonify({"items": [], "external": True,
+                        "message": "قاعدة البيانات على PostgreSQL (Neon). النسخ الاحتياطي عبر GitHub Actions (Neon backup) أو scripts/backup_pg.sh."})
+    items = [{"name": p.name, "size": p.stat().st_size, "at": dt.datetime.fromtimestamp(p.stat().st_mtime, dt.timezone.utc).isoformat()}
+             for p in reversed(bk.list_backups(BACKUP_DIR))]
+    return jsonify({"items": items[:30]})
+
+
+@app.post("/api/backups/download")
+@abbot_required
+def api_backup_download():
+    """ينشئ نسخة جديدة ويرسلها للمشرف (للحفظ خارج الخادم). تحتوي بيانات شخصية: احفظها بأمان."""
+    if USE_PG:
+        raise ApiError("النسخ الاحتياطي مع PostgreSQL يتم بسكربت scripts/backup_pg.sh (pg_dump) من جهازك.", 501)
+    keep = int(os.environ.get("DEIR_BACKUP_KEEP", "14"))
+    try:
+        path, manifest = bk.make_backup(DATA_DIR, BACKUP_DIR, keep=keep)
+    except bk.BackupError as e:
+        raise ApiError(str(e), 500)
+    with tx():
+        audit("backup.download", "backup", path.name, {"photos": len(manifest["photos"])})
+    return send_file(path, as_attachment=True, download_name=path.name, mimetype="application/gzip")
+
+
+# ------------------------------------------------------------------ سطر الأوامر
+def cli():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    if cmd == "init-db":
+        startup_checks()
+        init_db()
+        print("تم تجهيز قاعدة البيانات:", DB_PATH)
+    elif cmd == "create-admin":
+        startup_checks()
+        init_db()
+        username = input("اسم المستخدم (إنجليزي): ").strip()
+        full_name = input("الاسم الكامل: ").strip()
+        pw = getpass.getpass("كلمة المرور (8 أحرف على الأقل): ")
+        if pw != getpass.getpass("أعد كتابة كلمة المرور: "):
+            raise SystemExit("كلمتا المرور غير متطابقتين")
+        with app.test_request_context():
+            try:
+                username = username_check(username)
+                check_password_rules(pw, username)
+            except ApiError as e:
+                raise SystemExit(e.message)
+        c = connect()
+        c.execute("INSERT INTO users(username, password_hash, role, full_name) VALUES (?,?, 'abbot', ?)",
+                  (username, generate_password_hash(pw), full_name))
+        c.execute("INSERT INTO audit_log(ts, username, action, entity) VALUES (?,?,?,?)", (now_iso(), username, "cli.create_admin", "user"))
+        print("تم إنشاء مشرف الدير:", username)
+    elif cmd in ("backup", "list-backups", "restore") and USE_PG:
+        raise SystemExit("مع PostgreSQL استخدم scripts/backup_pg.sh و scripts/restore_pg.sh (pg_dump / pg_restore).")
+    elif cmd == "backup":
+        out = Path(sys.argv[sys.argv.index("--out") + 1]) if "--out" in sys.argv else BACKUP_DIR
+        path, mf = bk.make_backup(DATA_DIR, out, keep=int(os.environ.get("DEIR_BACKUP_KEEP", "14")))
+        print(f"تم إنشاء النسخة: {path}  (صور: {len(mf['photos'])})")
+        if mf["photos_referenced_but_missing"]:
+            print("تنبيه: صور مذكورة في القاعدة وغير موجودة:", len(mf["photos_referenced_but_missing"]))
+    elif cmd == "list-backups":
+        for p in bk.list_backups(BACKUP_DIR):
+            print(f"{p.name}  {p.stat().st_size / 1024:.0f} KB")
+    elif cmd == "restore":
+        if len(sys.argv) < 3 or "--yes" not in sys.argv:
+            raise SystemExit("الاستخدام: python app.py restore FILE --yes   (أوقف الخادم أولاً؛ تُحفظ البيانات الحالية في pre-restore-*)")
+        try:
+            import fcntl
+            lk = open(DATA_DIR / ".deir.lock", "a")
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except ImportError:
+            pass
+        except OSError:
+            raise SystemExit("الخادم يعمل حالياً على هذه البيانات. أوقفه ثم أعد المحاولة.")
+        try:
+            mf, prev = bk.restore_backup(sys.argv[2], DATA_DIR)
+        except bk.BackupError as e:
+            raise SystemExit("فشلت الاستعادة (لم يتغير شيء): " + str(e))
+        print(f"تمت الاستعادة من نسخة {mf['created_utc']} — صور: {len(mf['photos'])}. البيانات السابقة محفوظة في {prev}")
+    elif cmd == "run":
+        if PROD:
+            raise SystemExit("في الإنتاج استخدم gunicorn (انظر Dockerfile). خادم التطوير غير مخصص للإنتاج.")
+        startup_checks()
+        init_db()
+        start_backup_thread()
+        host = os.environ.get("DEIR_HOST", "127.0.0.1")
+        port = int(os.environ.get("DEIR_PORT", "8000"))
+        app.run(host=host, port=port, threaded=True)
+    else:
+        raise SystemExit(__doc__)
+
+
+if __name__ == "__main__":
+    cli()
+else:
+    startup_checks()
+    if not USE_PG:  # على PostgreSQL يُطبَّق المخطط مرة واحدة بالأمر: python app.py init-db
+        init_db()
+    start_backup_thread()

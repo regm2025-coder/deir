@@ -1,0 +1,238 @@
+"""طبقة قاعدة البيانات: PostgreSQL (Neon) عند ضبط DATABASE_URL، وإلا SQLite المحلية.
+
+الهدف: بقاء كود app.py كما هو تقريباً (execute / fetchone / fetchall / lastrowid / صفوف بالاسم والفهرس).
+- SQLite: للتطوير المحلي وللنسخة الحالية (لا تغيير في سلوكها).
+- PostgreSQL: وضع الإنتاج على Vercel + Neon. الاتصال لكل طلب، تلقائي الحفظ، والمعاملات صريحة (begin/commit).
+"""
+import os
+import re
+import sqlite3
+from pathlib import Path
+
+URL = os.environ.get("DATABASE_URL", "").strip()
+BACKEND = "postgres" if URL else "sqlite"
+
+# الجداول التي لها عمود id يُعاد بعد INSERT ليعمل cursor.lastrowid كما في SQLite
+_ID_TABLES = {"users", "lines", "members", "events", "attendance", "audit_log", "login_attempts", "attendance_scans"}
+_INSERT_RE = re.compile(r"^\s*INSERT\s+INTO\s+([a-z_]+)", re.I)
+
+# أسماء القيود في PostgreSQL ← المفاتيح التي يبحث عنها app.py في رسالة الخطأ (كما في SQLite)
+_CONSTRAINT_KEYS = {
+    "uq_users_username": "users.username",
+    "uq_lines_name": "lines.name",
+    "uq_lines_supervisor": "lines.supervisor_id",
+    "members_member_no_key": "members.member_no",
+    "members_qr_token_key": "members.qr_token",
+    "attendance_event_id_member_id_key": "attendance.event_id, attendance.member_id",
+    "attendance_scans_op_id_key": "attendance_scans.op_id",
+}
+
+if BACKEND == "sqlite":
+    Error = sqlite3.Error
+    DatabaseError = sqlite3.DatabaseError
+    IntegrityError = sqlite3.IntegrityError
+else:
+    class Error(Exception):
+        pass
+
+    class DatabaseError(Error):
+        pass
+
+    class IntegrityError(DatabaseError):
+        pass
+
+
+# ---------------------------------------------------------------- SQLite
+class _SqliteConn:
+    backend = "sqlite"
+
+    def __init__(self, path):
+        self.c = sqlite3.connect(path, timeout=20, isolation_level=None)
+        self.c.row_factory = sqlite3.Row
+        self.c.execute("PRAGMA foreign_keys = ON")
+
+    def execute(self, sql, params=()):
+        return self.c.execute(sql, params)
+
+    def executescript(self, text):
+        return self.c.executescript(text)
+
+    def begin(self):
+        self.c.execute("BEGIN IMMEDIATE")
+
+    def commit(self):
+        self.c.execute("COMMIT")
+
+    def rollback(self):
+        self.c.execute("ROLLBACK")
+
+    def lock(self, key):  # BEGIN IMMEDIATE يسلسل الكتّاب أصلاً
+        return None
+
+    def close(self):
+        self.c.close()
+
+
+# ---------------------------------------------------------------- PostgreSQL
+class Row(dict):
+    """صف يدعم row["col"] و row[0] و dict(row). الفهرس الرقمي موضعي حتى لو تكررت أسماء الأعمدة."""
+    __slots__ = ("_t",)
+
+    def __init__(self, names, values):
+        super().__init__(zip(names, values))
+        self._t = tuple(values)
+
+    def __getitem__(self, k):
+        if isinstance(k, int):
+            return self._t[k]
+        return dict.__getitem__(self, k)
+
+
+def _translate(sql, has_params):
+    """? → %s مع تجاهل النصوص بين علامتي اقتباس، وتهريب % الأصلية."""
+    if not has_params:
+        return sql
+    out, quote = [], False
+    for ch in sql:
+        if ch == "'":
+            quote = not quote
+            out.append(ch)
+        elif ch == "%":
+            out.append("%%")
+        elif ch == "?" and not quote:
+            out.append("%s")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _constraint(exc):
+    diag = getattr(exc, "diag", None)
+    return getattr(diag, "constraint_name", None) or getattr(exc, "constraint", None)
+
+
+def _wrap_error(exc):
+    state = getattr(exc, "sqlstate", None) or ""
+    msg = str(exc)
+    if state.startswith("23"):
+        key = _CONSTRAINT_KEYS.get(_constraint(exc) or "", _constraint(exc) or "")
+        return IntegrityError(f"{msg} [{key}]")
+    return DatabaseError(msg)
+
+
+class _PgCursor:
+    def __init__(self, rows, rowcount, lastrowid):
+        self._rows, self.rowcount, self.lastrowid = rows, rowcount, lastrowid
+        self._i = 0
+
+    def fetchone(self):
+        if self._i < len(self._rows):
+            self._i += 1
+            return self._rows[self._i - 1]
+        return None
+
+    def fetchall(self):
+        rest = self._rows[self._i:]
+        self._i = len(self._rows)
+        return rest
+
+    def __iter__(self):
+        while True:
+            r = self.fetchone()
+            if r is None:
+                return
+            yield r
+
+
+_driver = None
+
+
+def _load_driver():
+    global _driver
+    if _driver is None:
+        try:
+            import psycopg
+            _driver = ("psycopg", psycopg)
+        except ImportError:
+            if os.environ.get("DEIR_PG_SHIM") == "1":  # للاختبار المحلي فقط (tests/pgshim.py)
+                import sys
+                sys.path.insert(0, str(Path(__file__).resolve().parent / "tests"))
+                import pgshim
+                _driver = ("shim", pgshim)
+            else:
+                raise SystemExit("حزمة psycopg غير مثبتة: pip install 'psycopg[binary]'")
+    return _driver
+
+
+class _PgConn:
+    backend = "postgres"
+
+    def __init__(self, url):
+        name, drv = _load_driver()
+        self._drv = drv
+        try:
+            if name == "psycopg":
+                self.c = drv.connect(url, autocommit=True, prepare_threshold=None, connect_timeout=15)
+            else:
+                self.c = drv.connect(url)
+        except drv.Error as e:
+            raise DatabaseError("تعذّر الاتصال بقاعدة البيانات: " + str(e).strip()[:200]) from None
+
+    def execute(self, sql, params=()):
+        has_params = bool(params)
+        q = _translate(sql, has_params)
+        m = _INSERT_RE.match(q)
+        returning = bool(m and m.group(1).lower() in _ID_TABLES and "returning" not in q.lower())
+        if returning:
+            q = q.rstrip().rstrip(";") + " RETURNING id"
+        try:
+            cur = self.c.execute(q, tuple(params) if has_params else None)
+            names = [c.name for c in cur.description] if cur.description else []
+            rows = [Row(names, r) for r in cur.fetchall()] if names else []
+            rowcount = cur.rowcount
+        except self._drv.Error as e:
+            raise _wrap_error(e) from None
+        last = rows[0]["id"] if returning and rows else None
+        return _PgCursor([] if returning else rows, rowcount, last)
+
+    def executescript(self, text):
+        try:
+            self.c.execute(text)
+        except self._drv.Error as e:
+            raise _wrap_error(e) from None
+
+    def begin(self):
+        self.execute("BEGIN")
+
+    def commit(self):
+        self.execute("COMMIT")
+
+    def rollback(self):
+        self.execute("ROLLBACK")
+
+    def lock(self, key):
+        """قفل استشاري على مستوى المعاملة (آمن مع Neon pooler). يُحرَّر عند COMMIT/ROLLBACK."""
+        self.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (str(key),))
+
+    def close(self):
+        try:
+            self.c.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# ---------------------------------------------------------------- الواجهة العامة
+def connect(sqlite_path=None):
+    if BACKEND == "postgres":
+        return _PgConn(URL)
+    return _SqliteConn(sqlite_path)
+
+
+def init_schema(conn, base_dir):
+    base_dir = Path(base_dir)
+    if BACKEND == "postgres":
+        conn.executescript((base_dir / "schema_pg.sql").read_text(encoding="utf-8"))
+    else:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = FULL")
+        conn.executescript((base_dir / "schema.sql").read_text(encoding="utf-8"))

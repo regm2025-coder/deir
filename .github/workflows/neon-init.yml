@@ -1,0 +1,27 @@
+# تجهيز جداول Neon مرة واحدة من المتصفح (Actions → Neon init → Run workflow). لا يحتاج كمبيوتراً شخصياً.
+# الأسرار المطلوبة (Settings → Secrets and variables → Actions):
+#   DATABASE_URL_DIRECT  رابط Neon المباشر (بدون -pooler) مع sslmode=require
+#   DEIR_SECRET_KEY      نص عشوائي طويل
+#   DEIR_EVENT_NAMES     أسماء المناسبات الست بصيغة: اسم1|اسم2|اسم3|اسم4|اسم5|اسم6  (تُثبَّت نهائياً)
+name: Neon init
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  init:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: python app.py init-db
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
+          DEIR_SECRET_KEY: ${{ secrets.DEIR_SECRET_KEY }}
+          DEIR_EVENT_NAMES: ${{ secrets.DEIR_EVENT_NAMES }}
+          DEIR_ENV: production
+          DEIR_TZ: Asia/Aden
+        run: python app.py init-db

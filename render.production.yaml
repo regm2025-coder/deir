@@ -1,0 +1,24 @@
+# قالب الإنتاج على Render (خطة مدفوعة + قرص دائم). Render لا يقرأه تلقائياً؛ سمّه render.yaml عند الحاجة. لم يُجرَّب.
+services:
+  - type: web
+    name: deir-system
+    runtime: docker
+    plan: starter
+    healthCheckPath: /healthz
+    disk:
+      name: deir-data
+      mountPath: /data
+      sizeGB: 2
+    envVars:
+      - key: DEIR_ENV
+        value: production
+      - key: DEIR_DATA_DIR
+        value: /data
+      - key: DEIR_TZ
+        value: Asia/Aden
+      - key: DEIR_SECRET_KEY
+        generateValue: true
+      - key: DEIR_SETUP_CODE
+        sync: false        # تدخله أنت في لوحة Render
+      - key: DEIR_EVENT_NAMES
+        sync: false        # الأسماء الستة الحقيقية مفصولة بـ |  (تُثبَّت نهائياً)

@@ -1,0 +1,9 @@
+{
+  "buildCommand": "python build.py",
+  "functions": {
+    "app.py": {
+      "maxDuration": 60,
+      "excludeFiles": "{tests/**,docs/**,instance/**,*.md,Dockerfile,fly.toml,render*.yaml,backup.py}"
+    }
+  }
+}

@@ -1,0 +1,34 @@
+# نسخة احتياطية أسبوعية لقاعدة Neon (تشمل الصور) تُحفظ كملف مرفق في Actions لمدة 90 يوماً.
+# مهم: يجب أن يكون المستودع **خاصاً (Private)** لأن النسخة تحوي بيانات شخصية.
+# السر المطلوب: DATABASE_URL_DIRECT (الرابط المباشر بدون -pooler). تشغيل يدوي: Actions → Neon backup → Run workflow.
+name: Neon backup
+on:
+  schedule:
+    - cron: "0 3 * * 5"   # كل جمعة 03:00 UTC
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: تثبيت عميل PostgreSQL 17 (مطابق لإصدار Neon الحديث)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-17
+      - name: pg_dump + تحقق + بصمة
+        env:
+          DATABASE_URL_DIRECT: ${{ secrets.DATABASE_URL_DIRECT }}
+          PATH_PG: /usr/lib/postgresql/17/bin
+        run: |
+          export PATH="$PATH_PG:$PATH"
+          scripts/backup_pg.sh ./backups
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deir-pg-backup
+          path: backups/
+          retention-days: 90
+          if-no-files-found: error

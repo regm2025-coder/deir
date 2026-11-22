@@ -9,6 +9,9 @@ from PIL import Image  # noqa: E402
 import openpyxl  # noqa: E402
 
 
+PH = {"sup1": "771000001", "sup2": "771000002", "sup3": "771000003"}  # أرقام جوال المشرفين في الاختبار
+
+
 def png(color=(200, 150, 50), size=(300, 400)):
     b = io.BytesIO(); Image.new("RGB", size, color).save(b, "PNG"); b.seek(0); return b
 
@@ -24,7 +27,7 @@ class Client:
     def put(self, u, js=None, **kw): return self.req("put", u, json=js, **kw) if js is not None else self.req("put", u, **kw)
     def get(self, u, **kw): return self.c.get(u, **kw)
     def login(self, u, p):
-        r = self.post("/api/login", {"username": u, "password": p})
+        r = self.post("/api/login", {"phone": PH.get(u, u), "password": p})
         if r.status_code == 200: self.csrf = r.json["csrf"]
         return r
 
@@ -47,7 +50,7 @@ class T(unittest.TestCase):
         assert r.status_code == 200, r.json
         assert cls.abbot.login("abbot", "Abbot#Pass1").status_code == 200
         for i, (u, ln) in enumerate([("sup1", "خط مار جرجس"), ("sup2", "خط العذراء")], 1):
-            r = cls.abbot.post("/api/supervisors", {"username": u, "password": "Temp#Pass12", "full_name": f"مشرف {i}", "line_name": ln, "region": "المنطقة %d" % i})
+            r = cls.abbot.post("/api/supervisors", {"phone": PH[u], "password": "Temp#Pass12", "full_name": f"مشرف {i}", "line_name": ln, "region": "المنطقة %d" % i})
             assert r.status_code == 201, r.json
         cls.sup1, cls.sup2 = Client(), Client()
         for cl, u in ((cls.sup1, "sup1"), (cls.sup2, "sup2")):
@@ -67,7 +70,7 @@ class T(unittest.TestCase):
         c = Client()
         self.assertEqual(c.login("abbot", "wrong").status_code, 401)
         raw = A.app.test_client()
-        self.assertEqual(raw.post("/api/login", json={"username": "abbot", "password": "Abbot#Pass1"}).status_code, 403)  # بلا CSRF
+        self.assertEqual(raw.post("/api/login", json={"phone": "abbot", "password": "Abbot#Pass1"}).status_code, 403)  # بلا CSRF
         self.assertEqual(Client().get("/api/members").status_code, 401)
 
     def test_03_password_hashed(self):
@@ -82,7 +85,7 @@ class T(unittest.TestCase):
         A.connect().execute("DELETE FROM login_attempts")
 
     def test_05_must_change_password(self):
-        r = self.abbot.post("/api/supervisors", {"username": "sup3", "password": "Temp#Pass12", "full_name": "مشرف 3", "line_name": "خط ثالث", "region": "م"})
+        r = self.abbot.post("/api/supervisors", {"phone": PH["sup3"], "password": "Temp#Pass12", "full_name": "مشرف 3", "line_name": "خط ثالث", "region": "م"})
         c = Client(); c.login("sup3", "Temp#Pass12")
         self.assertEqual(c.get("/api/members").status_code, 403)
         self.assertTrue(c.get("/api/members").json.get("must_change_password"))
@@ -123,7 +126,7 @@ class T(unittest.TestCase):
         self.assertEqual(r.status_code, 200); self.assertEqual(r.json["member"]["region"], "حي جديد")
         # مشرف الخط لا يعطّل ولا يدير
         self.assertEqual(self.sup1.post(f"/api/members/{a['id']}/active", {"active": False}).status_code, 403)
-        self.assertEqual(self.sup1.post("/api/supervisors", {"username": "hack", "password": "Abcdefg#12", "full_name": "x y", "line_name": "z", "region": "q"}).status_code, 403)
+        self.assertEqual(self.sup1.post("/api/supervisors", {"phone": "771999999", "password": "Abcdefg#12", "full_name": "x y", "line_name": "z", "region": "q"}).status_code, 403)
         self.assertEqual(self.sup1.put("/api/events/1", {"is_open": False}).status_code, 403)
         self.assertEqual(self.sup1.get("/api/audit").status_code, 403)
         self.assertEqual(self.sup1.put(f"/api/lines/{self.l2}", {"name": "x"}).status_code, 403)
@@ -271,6 +274,51 @@ class T(unittest.TestCase):
         for f in ("event.pdf", "line.pdf", "summary.pdf"):
             if os.path.exists(os.path.join(TMP, f)): shutil.copy(os.path.join(TMP, f), "/tmp/claude-0/pdfs/" + f)
 
+
+    def test_60_phone_login_and_validation(self):
+        a = self.abbot
+        sup = {"password": "Temp#Pass12", "full_name": "مشرف جوال", "line_name": "خط الجوال", "region": "م"}
+        # رقم غير صالح / ناقص
+        for bad in ("", "abc", "12345", "0666123456", "+967 66 123"):
+            r = a.post("/api/supervisors", {**sup, "phone": bad}); self.assertEqual(r.status_code, 400, bad)
+        # توحيد الصيغ: عربية/مسافات/+967/00967/صفر أول كلها نفس الرقم
+        r = a.post("/api/supervisors", {**sup, "phone": "٠٧٧٢٠٠٠٠٠١"}); self.assertEqual(r.status_code, 201, r.json)
+        for dup in ("772000001", "0772000001", "+967 772 000 001", "00967772000001", "967-772-000-001"):
+            r = a.post("/api/supervisors", {**sup, "phone": dup, "line_name": "خط آخر " + dup}); self.assertEqual(r.status_code, 409, dup)
+            self.assertIn("الجوال", r.json["error"])
+        # دخول بأي صيغة للرقم
+        for form in ("772000001", "0772000001", "+967772000001", "٧٧٢٠٠٠٠٠١"):
+            c = Client(); self.assertEqual(c.login(form, "Temp#Pass12").status_code, 200, form)
+        c = Client(); r = c.login("772000001", "wrong-pass"); self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json["error"], "رقم الجوال أو كلمة المرور غير صحيحة")
+        r = Client().login("779999999", "Temp#Pass12"); self.assertEqual(r.status_code, 401)  # رقم غير موجود
+        self.assertEqual(r.json["error"], "رقم الجوال أو كلمة المرور غير صحيحة")
+        # لا يدخل المشرف باسم مستخدم (الرقم الداخلي) إن كان له جوال، ولا يظهر username في القوائم
+        sups = a.get("/api/supervisors").json["supervisors"]
+        me = [s for s in sups if s["phone"] == "967772000001"][0]
+        self.assertEqual(me["phone"], "967772000001")
+        # عزل البيانات: المشرف الجديد لا يرى أعضاء الخطوط الأخرى
+        c = Client(); c.login("772000001", "Temp#Pass12")
+        c.post("/api/password", {"old_password": "Temp#Pass12", "new_password": "New#Pass123"})
+        mem = c.get("/api/members?per=200").json["items"]
+        self.assertEqual([m for m in mem if m["line_id"] != me["line_id"]], [])
+        self.assertEqual(c.get("/api/supervisors").status_code, 403)
+        # الجوال مفرد أيضاً عند التعديل
+        o = [s for s in sups if s["phone"] != "967772000001" and s["phone"]][0]
+        r = a.put("/api/supervisors/%d" % o["id"], {"phone": "772000001"}); self.assertEqual(r.status_code, 409)
+
+    def test_61_legacy_account_without_phone(self):
+        # حساب قديم بلا جوال يظل يدخل باسم مستخدمه، ثم يُضاف له رقم فيدخل به
+        con = A.connect()
+        from werkzeug.security import generate_password_hash as g
+        con.execute("INSERT INTO users(username, password_hash, role, full_name, must_change_password) VALUES (?,?, 'line_supervisor', ?, 0)",
+                    ("legacy1", g("Legacy#Pass1"), "مشرف قديم"))
+        uid = con.execute("SELECT id FROM users WHERE username = ?", ("legacy1",)).fetchone()["id"]; con.close()
+        c = Client(); self.assertEqual(c.login("legacy1", "Legacy#Pass1").status_code, 200)
+        r = self.abbot.put("/api/supervisors/%d" % uid, {"phone": "0773000009"}); self.assertEqual(r.status_code, 200, r.json)
+        self.assertEqual(Client().login("773000009", "Legacy#Pass1").status_code, 200)
+        self.assertEqual(Client().login("legacy1", "Legacy#Pass1").status_code, 401)  # بعد تسجيل الجوال لا يعمل اسم المستخدم
+        self.assertEqual(Client().login("abbot", "Abbot#Pass1").status_code, 200)  # مشرف الدير يحتفظ بدخوله
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

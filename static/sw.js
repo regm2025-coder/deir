@@ -1,5 +1,5 @@
 // نظام الدير — Service Worker: يخزّن واجهة التطبيق فقط (لا تُخزَّن بيانات الأعضاء ولا طلبات /api)
-const CACHE = "deir-shell-v2";
+const CACHE = "deir-shell-v3";
 const SHELL = ["/", "/static/css/app.css", "/static/js/core.js", "/static/js/pages.js", "/static/js/members.js", "/static/js/scan.js",
   "/static/js/cards.js", "/static/js/boot.js", "/static/img/emblem.svg", "/static/vendor/qrcode.js", "/static/vendor/jsQR.js",
   "/static/fonts/Tajawal-Regular.ttf", "/static/fonts/Tajawal-Medium.ttf", "/static/fonts/Tajawal-Bold.ttf", "/static/fonts/Tajawal-ExtraBold.ttf", "/manifest.webmanifest"];

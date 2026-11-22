@@ -14,7 +14,7 @@
       <h1>${st.name}</h1><p class="sub">${setup ? "الإعداد الأول: أنشئ حساب مشرف الدير" : "تسجيل الدخول إلى نظام الدير"}</p>
       <form id="f" class="stack" autocomplete="on" novalidate>
         ${setup ? html`<div class="field"><label for="fn">الاسم الكامل</label><input id="fn" class="input" name="full_name" required autocomplete="name"></div>` : ""}
-        <div class="field"><label for="un">اسم المستخدم</label><input id="un" class="input" dir="ltr" name="username" required autocomplete="username" autocapitalize="none" spellcheck="false"></div>
+        <div class="field"><label for="un">${setup ? "اسم المستخدم" : "رقم الجوال"}</label><input id="un" class="input" dir="ltr" name="username" required autocomplete="${setup ? "username" : "tel"}" ${setup ? "" : html`inputmode="tel" placeholder="777123456"`} autocapitalize="none" spellcheck="false">${setup ? "" : html`<span class="hint">مشرف الدير الرئيسي يمكنه إدخال اسم المستخدم بدلاً من الرقم</span>`}</div>
         <div class="field"><label for="pw">كلمة المرور</label><input id="pw" class="input" dir="ltr" type="password" name="password" required autocomplete="${setup ? "new-password" : "current-password"}"></div>
         ${setup ? html`<div class="field"><label for="pw2">تأكيد كلمة المرور</label><input id="pw2" class="input" dir="ltr" type="password" name="password2" autocomplete="new-password"><span class="hint">8 أحرف على الأقل</span></div>
           ${st.setup.codeRequired ? html`<div class="field"><label for="sc">رمز الإعداد (من إعدادات الخادم)</label><input id="sc" class="input" dir="ltr" name="setup_code" autocomplete="off"></div>` : ""}` : ""}
@@ -32,7 +32,7 @@
             if (fieldVal(fd, "password") !== fieldVal(fd, "password2")) return fail("كلمتا المرور غير متطابقتين");
             await api("/setup", { method: "POST", body: { username: fieldVal(fd, "username"), full_name: fieldVal(fd, "full_name"), password: fd.get("password"), setup_code: fieldVal(fd, "setup_code") } });
           }
-          const r = await api("/login", { method: "POST", body: { username: fieldVal(fd, "username"), password: fd.get("password") } });
+          const r = await api("/login", { method: "POST", body: { phone: fieldVal(fd, "username"), password: fd.get("password") } });
           App.state.csrf = r.csrf; await App.refreshSession(); App.state.setup = { needed: false };
           location.hash = "#/dashboard"; App.route_();
         } catch (err) { fail(err.message); }
@@ -100,13 +100,13 @@
         <div class="row"><button class="btn" id="addsup">${icon("plus")} إضافة مشرف وخط</button><button class="btn ghost" id="addline">${icon("plus")} خط بدون مشرف</button></div></div>
         <div class="table-wrap"><table class="t stack-m"><thead><tr><th>الخط</th><th>المنطقة</th><th>المشرف</th><th class="c">الأعضاء</th><th class="c">الحالة</th><th></th></tr></thead><tbody>
         ${lines.map((l) => html`<tr><td class="first" data-l="الخط"><b>${l.name}</b></td><td data-l="المنطقة">${l.region || "—"}</td>
-          <td data-l="المشرف">${l.supervisor_id ? html`<div class="who-cell">${App.avatar(l.supervisor_has_photo ? `/api/users/${l.supervisor_id}/photo` : null, l.supervisor_name, "sm")}<div><b>${l.supervisor_name}</b><span class="num">${l.supervisor_username}</span></div></div>` : html`<span class="muted">بلا مشرف</span>`}</td>
+          <td data-l="المشرف">${l.supervisor_id ? html`<div class="who-cell">${App.avatar(l.supervisor_has_photo ? `/api/users/${l.supervisor_id}/photo` : null, l.supervisor_name, "sm")}<div><b>${l.supervisor_name}</b><span class="num" dir="ltr">${App.fmtPhone(l.supervisor_phone)}</span></div></div>` : html`<span class="muted">بلا مشرف</span>`}</td>
           <td class="c" data-l="الأعضاء">${l.members_count}</td>
           <td class="c" data-l="الحالة">${l.supervisor_id ? (l.supervisor_active ? html`<span class="badge ok">نشط</span>` : html`<span class="badge err">معطّل</span>`) : html`<span class="badge gray">—</span>`}</td>
           <td><div class="row" style="gap:.4rem">${l.supervisor_id ? html`<button class="btn sm ghost" data-sup="${l.supervisor_id}">${icon("edit")} المشرف</button>` : ""}
             <button class="btn sm ghost" data-line="${l.id}">${icon("line")} الخط</button>
             <a class="btn sm ghost" href="#/members?line_id=${l.id}">${icon("users")} الأعضاء</a></div></td></tr>`)}
-        ${orphan.map((s) => html`<tr><td data-l="الخط"><span class="muted">بلا خط</span></td><td>—</td><td data-l="المشرف"><b>${s.full_name}</b> <span class="num muted">${s.username}</span></td><td class="c">0</td>
+        ${orphan.map((s) => html`<tr><td data-l="الخط"><span class="muted">بلا خط</span></td><td>—</td><td data-l="المشرف"><b>${s.full_name}</b> <span class="num muted" dir="ltr">${App.fmtPhone(s.phone)}</span></td><td class="c">0</td>
           <td class="c">${s.active ? html`<span class="badge ok">نشط</span>` : html`<span class="badge err">معطّل</span>`}</td><td><button class="btn sm ghost" data-sup="${s.id}">${icon("edit")} المشرف</button></td></tr>`)}
         </tbody></table>${lines.length || orphan.length ? "" : html`<div class="empty">${icon("shield")}<p>لم تُضف خطوط بعد</p></div>`}</div>`.s;
       $("#addsup").onclick = () => supModal(null);
@@ -121,8 +121,7 @@
         title: edit ? "تعديل المشرف: " + s.full_name : "إضافة مشرف خط وخطه",
         body: html`<form id="sf" class="form-grid" novalidate>
           <div class="field"><label>الاسم الكامل للمشرف</label><input class="input" name="full_name" required value="${edit ? s.full_name : ""}"></div>
-          ${edit ? html`<div class="field"><label>اسم المستخدم</label><input class="input" dir="ltr" value="${s.username}" disabled></div>`
-            : html`<div class="field"><label>اسم المستخدم (إنجليزي)</label><input class="input" dir="ltr" name="username" required autocapitalize="none" autocomplete="off"></div>`}
+          <div class="field"><label>رقم الجوال (للدخول)</label><input class="input" dir="ltr" name="phone" type="tel" inputmode="tel" required autocomplete="off" placeholder="777123456" value="${edit && s.phone ? App.fmtPhone(s.phone) : ""}">${edit && !s.phone ? html`<span class="hint">حساب قديم بلا رقم جوال: أضف الرقم ليدخل به</span>` : ""}</div>
           <div class="field"><label>اسم الخط</label><input class="input" name="line_name" required value="${edit ? s.line_name || "" : ""}" ${edit && !s.line_id ? "disabled" : ""}></div>
           <div class="field"><label>المنطقة</label><input class="input" name="region" required value="${edit ? s.region || "" : ""}" ${edit && !s.line_id ? "disabled" : ""}></div>
           <div class="field full"><label>${edit ? "كلمة مرور جديدة (اتركها فارغة بلا تغيير)" : "كلمة المرور المؤقتة"}</label>
@@ -142,11 +141,12 @@
           let id = s && s.id;
           if (edit) {
             const body = { full_name: fieldVal(fd, "full_name"), active: fd.has("active") };
+            if (fieldVal(fd, "phone")) body.phone = fieldVal(fd, "phone");
             if (s.line_id) { body.line_name = fieldVal(fd, "line_name"); body.region = fieldVal(fd, "region"); }
             if (fieldVal(fd, "password")) body.new_password = fd.get("password");
             await api("/supervisors/" + id, { method: "PUT", body });
           } else {
-            const r = await api("/supervisors", { method: "POST", body: { full_name: fieldVal(fd, "full_name"), username: fieldVal(fd, "username"), password: fd.get("password"), line_name: fieldVal(fd, "line_name"), region: fieldVal(fd, "region") } });
+            const r = await api("/supervisors", { method: "POST", body: { full_name: fieldVal(fd, "full_name"), phone: fieldVal(fd, "phone"), password: fd.get("password"), line_name: fieldVal(fd, "line_name"), region: fieldVal(fd, "region") } });
             id = r.id;
           }
           const ph = getPhoto();
@@ -163,7 +163,7 @@
         body: html`<form id="lf" class="form-grid"><div class="field"><label>اسم الخط</label><input class="input" name="name" required value="${edit ? l.name : ""}"></div>
           <div class="field"><label>المنطقة</label><input class="input" name="region" required value="${edit ? l.region : ""}"></div>
           ${edit ? html`<div class="field full"><label>المشرف المسؤول</label><select class="select" name="supervisor_id"><option value="">— بلا مشرف —</option>
-            ${free.map((s) => html`<option value="${s.id}" ${l.supervisor_id === s.id ? "selected" : ""}>${s.full_name} (${s.username})</option>`)}</select></div>` : ""}
+            ${free.map((s) => html`<option value="${s.id}" ${l.supervisor_id === s.id ? "selected" : ""}>${s.full_name}${s.phone ? " (" + App.fmtPhone(s.phone) + ")" : ""}</option>`)}</select></div>` : ""}
           <div class="full"><div id="msg" class="alert err" hidden></div></div></form>`,
         foot: html`<button class="btn" id="save">حفظ</button><button class="btn ghost" data-close>إلغاء</button>`,
       });
@@ -191,7 +191,7 @@
         <div class="field"><label>الاسم الكامل</label><input class="input" name="full_name" required value="${u.full_name}"></div>
         ${sup && u.line ? html`<div class="field"><label>اسم الخط</label><input class="input" name="line_name" required value="${u.line.name}"></div>
           <div class="field"><label>المنطقة</label><input class="input" name="region" required value="${u.line.region}"></div>` : ""}
-        <div class="field"><label>اسم المستخدم</label><input class="input" dir="ltr" value="${u.username}" disabled></div>
+        <div class="field"><label>${u.phone ? "رقم الجوال" : "اسم المستخدم"}</label><input class="input" dir="ltr" value="${u.phone ? App.fmtPhone(u.phone) : u.username}" disabled></div>
         ${App.photoPickerHtml("صورتي")}
         <button class="btn" type="submit">حفظ</button></form></section>
       <section class="card"><div class="card-head"><h2>تغيير كلمة المرور</h2></div><form id="wf" class="stack">

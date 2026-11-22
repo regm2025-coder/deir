@@ -85,7 +85,9 @@ def main():
         dst.begin()
         try:
             for t in ORDER:
-                cols = COLS[t]
+                cols = list(COLS[t])
+                if t == "users" and "phone" in [c[1] for c in src.execute("PRAGMA table_info(users)")]:
+                    cols.append("phone")
                 rows = src.execute(f"SELECT {', '.join(cols)} FROM {t} ORDER BY id").fetchall()
                 ins = [c for c in cols]
                 if t == "users":  # created_by يُضبط بعد إدخال الجميع (مرجع ذاتي)

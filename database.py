@@ -21,6 +21,7 @@ _CONSTRAINT_KEYS = {
     "uq_users_username": "users.username",
     "uq_lines_name": "lines.name",
     "uq_lines_supervisor": "lines.supervisor_id",
+    "uq_users_phone": "users.phone",
     "members_member_no_key": "members.member_no",
     "members_qr_token_key": "members.qr_token",
     "attendance_event_id_member_id_key": "attendance.event_id, attendance.member_id",
@@ -236,3 +237,8 @@ def init_schema(conn, base_dir):
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = FULL")
         conn.executescript((base_dir / "schema.sql").read_text(encoding="utf-8"))
+        # ترحيل متوافق: إضافة عمود الجوال لقواعد قديمة دون المساس بالبيانات
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
+        if "phone" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN phone TEXT")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_phone ON users(phone) WHERE phone IS NOT NULL")

@@ -313,6 +313,37 @@ def like_escape(s):
     return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+PHONE_CC = os.environ.get("DEIR_PHONE_CC", "967")  # رمز الدولة الافتراضي (اليمن)
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
+def phone_canon(raw):
+    """يوحّد رقم الجوال إلى أرقام فقط مع رمز الدولة (مثال: 967771234567) أو يعيد None إن لم يكن صالحاً.
+    يقبل الأرقام العربية والمسافات والشرطات و+ و00، وصيغة محلية بصفر أول أو بدونه (9 أرقام)."""
+    d = re.sub(r"[\s\-().+\u200e\u200f]", "", str(raw or "").translate(_AR_DIGITS))
+    if not d.isdigit():
+        return None
+    if d.startswith("00"):
+        d = d[2:]
+    elif d.startswith("0"):
+        d = PHONE_CC + d[1:]
+    elif len(d) == 9:
+        d = PHONE_CC + d
+    if d.startswith(PHONE_CC):
+        local = d[len(PHONE_CC):]
+        if len(local) != 9 or local[0] != "7":  # جوال يمني: 9 أرقام تبدأ بـ 7
+            return None
+        return d
+    return d if 8 <= len(d) <= 15 and d[0] != "0" else None
+
+
+def phone_check(raw):
+    p = phone_canon(raw)
+    if not p:
+        raise ApiError("رقم الجوال غير صالح. مثال: 777123456 أو 0777123456 أو +967777123456")
+    return p
+
+
 def check_password_rules(pw, username=""):
     if not isinstance(pw, str) or len(pw) < 8:
         raise ApiError("كلمة المرور يجب ألا تقل عن 8 أحرف")
@@ -428,7 +459,7 @@ def can_access_member(u, member):
 def user_public(u):
     ln = user_line(u) if u["role"] == "line_supervisor" else None
     return {
-        "id": u["id"], "username": u["username"], "role": u["role"], "full_name": u["full_name"],
+        "id": u["id"], "username": u["username"], "phone": u["phone"], "role": u["role"], "full_name": u["full_name"],
         "has_photo": bool(u["photo"]), "must_change_password": bool(u["must_change_password"]),
         "line": {"id": ln["id"], "name": ln["name"], "region": ln["region"]} if ln else None,
     }
@@ -623,19 +654,27 @@ def login_blocked(username, ip):
 @app.post("/api/login")
 def api_login():
     data = body()
-    username = str(data.get("username", "")).strip()[:60]
+    ident = str(data.get("phone", data.get("username", ""))).strip()[:60]
     pw = str(data.get("password", ""))[:200]
     ip = request.remote_addr or ""
     d = db()
-    if login_blocked(username, ip):
+    phone = phone_canon(ident)
+    key = phone or ident.lower()
+    if login_blocked(key, ip):
         raise ApiError("محاولات كثيرة خاطئة. انتظر 10 دقائق ثم حاول مرة أخرى", 429)
-    row = d.execute("SELECT * FROM users WHERE lower(username) = lower(?) AND active = 1", (username,)).fetchone()
+    row = None
+    if phone:
+        row = d.execute("SELECT * FROM users WHERE phone = ? AND active = 1", (phone,)).fetchone()
+    if row is None and ident:
+        # توافق مع الحسابات القائمة: مشرف الدير (باسم المستخدم) ومن لم يُسجَّل جواله بعد
+        row = d.execute("SELECT * FROM users WHERE lower(username) = lower(?) AND active = 1 "
+                        "AND (role = 'abbot' OR phone IS NULL)", (ident,)).fetchone()
     ok = check_password_hash(row["password_hash"] if row else _DUMMY_HASH, pw) and row is not None
-    d.execute("INSERT INTO login_attempts(username, ip, ts, ok) VALUES (?,?,?,?)", (username.lower(), ip, int(time.time()), int(ok)))
+    d.execute("INSERT INTO login_attempts(username, ip, ts, ok) VALUES (?,?,?,?)", (key, ip, int(time.time()), int(ok)))
     d.execute("DELETE FROM login_attempts WHERE ts < ?", (int(time.time()) - 86400,))
     if not ok:
-        audit("login.failed", "user", "", {"username": username}, username=username or "-")
-        raise ApiError("اسم المستخدم أو كلمة المرور غير صحيحة", 401)
+        audit("login.failed", "user", "", {"login": key}, username=key or "-")
+        raise ApiError("رقم الجوال أو كلمة المرور غير صحيحة", 401)
     session.clear()
     session.permanent = True
     session["uid"] = row["id"]
@@ -664,7 +703,7 @@ def api_password():
     if not check_password_hash(u["password_hash"], str(data.get("old_password", ""))):
         raise ApiError("كلمة المرور الحالية غير صحيحة", 403)
     new = data.get("new_password")
-    check_password_rules(new, u["username"])
+    check_password_rules(new, u["phone"] or u["username"])
     if new == data.get("old_password"):
         raise ApiError("اختر كلمة مرور مختلفة عن الحالية")
     h = generate_password_hash(new)
@@ -705,7 +744,7 @@ def api_logo_upload():
 
 # ------------------------------------------------------------------ مشرفو الخطوط والخطوط
 def line_rows(u):
-    sql = """SELECT l.id, l.name, l.region, l.supervisor_id, su.full_name AS supervisor_name, su.username AS supervisor_username,
+    sql = """SELECT l.id, l.name, l.region, l.supervisor_id, su.full_name AS supervisor_name, su.phone AS supervisor_phone,
                     su.active AS supervisor_active, (su.photo IS NOT NULL) AS supervisor_has_photo,
                     (SELECT COUNT(*) FROM members m WHERE m.line_id = l.id AND m.active = 1) AS members_count
              FROM lines l LEFT JOIN users su ON su.id = l.supervisor_id"""
@@ -734,25 +773,26 @@ def username_check(username):
 @abbot_required
 def api_supervisor_create():
     data = body()
-    username = username_check(data.get("username"))
+    phone = phone_check(data.get("phone"))
     full_name = clean(data.get("full_name"), 120, "اسم المشرف")
     line_name = clean(data.get("line_name"), 80, "اسم الخط")
     region = clean(data.get("region"), 80, "المنطقة")
     pw = data.get("password")
-    check_password_rules(pw, username)
+    check_password_rules(pw, phone)
     try:
         with tx() as d:
+            # اسم المستخدم الداخلي = رقم الجوال (لا يظهر ولا يُستخدم للدخول)
             cur = d.execute(
-                "INSERT INTO users(username, password_hash, role, full_name, must_change_password, created_by) "
-                "VALUES (?,?, 'line_supervisor', ?, 1, ?)",
-                (username, generate_password_hash(pw), full_name, current_user()["id"]))
+                "INSERT INTO users(username, phone, password_hash, role, full_name, must_change_password, created_by) "
+                "VALUES (?,?,?, 'line_supervisor', ?, 1, ?)",
+                (phone, phone, generate_password_hash(pw), full_name, current_user()["id"]))
             uid = cur.lastrowid
             lc = d.execute("INSERT INTO lines(name, region, supervisor_id) VALUES (?,?,?)", (line_name, region, uid))
-            audit("supervisor.create", "user", uid, {"username": username, "line": line_name, "line_id": lc.lastrowid})
+            audit("supervisor.create", "user", uid, {"phone": phone, "line": line_name, "line_id": lc.lastrowid})
     except DB.IntegrityError as e:
         msg = str(e)
-        if "users.username" in msg:
-            raise ApiError("اسم المستخدم مستخدم من قبل", 409)
+        if "users.phone" in msg or "users.username" in msg:
+            raise ApiError("رقم الجوال مسجّل لمشرف آخر", 409)
         if "lines.name" in msg:
             raise ApiError("يوجد خط بنفس الاسم", 409)
         raise
@@ -773,9 +813,11 @@ def api_supervisor_update(uid):
         fields["full_name"] = clean(data["full_name"], 120, "اسم المشرف")
     if "active" in data:
         fields["active"] = 1 if data["active"] else 0
+    if data.get("phone"):
+        fields["phone"] = phone_check(data["phone"])
     pw = data.get("new_password")
     if pw:
-        check_password_rules(pw, sup["username"])
+        check_password_rules(pw, fields.get("phone") or sup["phone"] or sup["username"])
         fields["password_hash"] = generate_password_hash(pw)
         fields["must_change_password"] = 1
     try:
@@ -790,7 +832,9 @@ def api_supervisor_update(uid):
                 t.execute("UPDATE lines SET name = ?, region = ? WHERE id = ?", (nm, rg, ln["id"]))
                 changes.update({"line_name": nm, "region": rg})
             audit("supervisor.update", "user", uid, changes)
-    except DB.IntegrityError:
+    except DB.IntegrityError as e:
+        if "users.phone" in str(e):
+            raise ApiError("رقم الجوال مسجّل لمشرف آخر", 409)
         raise ApiError("يوجد خط بنفس الاسم", 409)
     return jsonify({"ok": True})
 
@@ -842,7 +886,7 @@ def api_line_update(lid):
 @app.get("/api/supervisors")
 @abbot_required
 def api_supervisors():
-    rows = db().execute("""SELECT u.id, u.username, u.full_name, u.active, u.must_change_password, (u.photo IS NOT NULL) AS has_photo,
+    rows = db().execute("""SELECT u.id, u.username, u.phone, u.full_name, u.active, u.must_change_password, (u.photo IS NOT NULL) AS has_photo,
                                   l.id AS line_id, l.name AS line_name, l.region
                            FROM users u LEFT JOIN lines l ON l.supervisor_id = u.id
                            WHERE u.role = 'line_supervisor' ORDER BY u.full_name""").fetchall()

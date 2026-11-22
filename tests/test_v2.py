@@ -13,6 +13,9 @@ sqlite_only = unittest.skipIf(PG, 'اختبار خاص بـ SQLite (ملفات/�
 from PIL import Image  # noqa: E402
 
 
+PHN = {"supa": "771000011", "supb": "771000012"}
+
+
 class C:
     def __init__(self):
         self.c = A.app.test_client(); self.csrf = self.c.get("/api/session").json["csrf"]
@@ -22,7 +25,7 @@ class C:
     def put(self, u, js): return self.r("put", u, json=js)
     def get(self, u): return self.c.get(u)
     def login(self, u, p):
-        x = self.post("/api/login", {"username": u, "password": p}); self.csrf = x.json.get("csrf", self.csrf); return x
+        x = self.post("/api/login", {"phone": PHN.get(u, u), "password": p}); self.csrf = x.json.get("csrf", self.csrf); return x
 
 
 def png():
@@ -39,7 +42,7 @@ class T(unittest.TestCase):
         cls.ab = C(); cls.ab.post("/api/setup", {"username": "abbot", "password": "Abbot#Pass1", "full_name": "مشرف الدير"}); cls.ab.login("abbot", "Abbot#Pass1")
         cls.phones = {}
         for u in ("supa", "supb"):
-            cls.ab.post("/api/supervisors", {"username": u, "password": "Temp#Pass12", "full_name": "مشرف " + u, "line_name": "خط " + u, "region": "م"})
+            cls.ab.post("/api/supervisors", {"phone": PHN[u], "password": "Temp#Pass12", "full_name": "مشرف " + u, "line_name": "خط " + u, "region": "م"})
             c = C(); c.login(u, "Temp#Pass12"); c.post("/api/password", {"old_password": "Temp#Pass12", "new_password": "New#Pass1234"}); cls.phones[u] = c
         cls.pa, cls.pb = cls.phones["supa"], cls.phones["supb"]
         r = cls.pa.post("/api/members", data={"full_name": "أنطونيوس بولس سمعان", "region": "ح", "age": "20", "photo": (png(), "a.png")}, content_type="multipart/form-data")
@@ -108,11 +111,11 @@ class T(unittest.TestCase):
         r = self.pb.post("/api/attendance/scan", {"event_id": 5, "code": str(self.no), "method": "manual"}); self.assertEqual(r.json["status"], "ok")
         self.pb.post("/api/attendance/scan", {"event_id": 5, "code": str(self.no), "method": "manual"})
         self.pb.post("/api/attendance/scan", {"event_id": 5, "code": "999999", "method": "manual"})
-        items = self.ab.get("/api/audit?q=supb").json["items"]
+        items = self.ab.get("/api/audit?q=967771000012").json["items"]
         acts = {i["action"] for i in items}
         self.assertTrue({"attendance.manual", "attendance.manual_duplicate", "attendance.manual_failed"} <= acts)
         rec = [i for i in items if i["action"] == "attendance.manual"][0]
-        self.assertEqual(rec["username"], "supb"); self.assertTrue(rec["ts"].endswith("Z"))
+        self.assertEqual(rec["username"], "967771000012"); self.assertTrue(rec["ts"].endswith("Z"))
         d = json.loads(rec["details"]); self.assertEqual(d["member_no"], self.no); self.assertEqual(d["method"], "manual"); self.assertIn("scanned_at", d)
         self.assertEqual(self.rows(5)[0]["method"], "manual"); self.assertEqual(self.rows(5)[0]["scanned_by_name"], "مشرف supb")
         self.assertEqual(self.pb.get("/api/audit").status_code, 403)

@@ -50,6 +50,7 @@
   // ---------- تنسيقات
   const dtf = new Intl.DateTimeFormat("ar-u-nu-latn", { dateStyle: "medium", timeStyle: "short" });
   const df = new Intl.DateTimeFormat("ar-u-nu-latn", { dateStyle: "medium" });
+  App.fmtPhone = (p) => (p ? "+" + p : "—");
   App.fmtTime = (iso) => { if (!iso) return "—"; const d = new Date(iso); return isNaN(d) ? iso : dtf.format(d); };
   App.fmtDate = (iso) => { if (!iso) return "—"; const d = new Date(iso.length === 10 ? iso + "T00:00:00" : iso); return isNaN(d) ? iso : df.format(d); };
   App.debounce = (fn, ms = 300) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };

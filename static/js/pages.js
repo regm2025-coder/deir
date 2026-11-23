@@ -72,11 +72,19 @@
   // ============ لوحة التحكم
   App.route("/dashboard", async (view) => {
     App.setTitle("لوحة التحكم");
-    const s = await api("/stats"), u = App.state.user, ab = u.role === "abbot";
+    const u = App.state.user, ab = u.role !== "line_supervisor";
+    if (!App.can("reports", "view") && u.role === "official") {
+      App.setTitle("لوحة التحكم");
+      const pr = u.perms || {};
+      view.innerHTML = html`<div class="page-head"><div><h1>مرحباً ${u.full_name}</h1><p>${(u.official && u.official.positions.join(" • ")) || ""}</p></div></div>
+        <div class="card"><h3>صلاحياتك الحالية</h3>${Object.keys(pr).length ? html`<p class="muted">${Object.keys(pr).length} قسماً مفتوحاً لك. استخدم القائمة للوصول إليها.</p>` : html`<p class="muted">لم تُمنح صلاحيات بعد. يمكن لمشرف الدير فتحها لك في أي وقت.</p>`}</div>`;
+      return;
+    }
+    const s = await api("/stats");
     const maxM = Math.max(1, ...s.per_line.map((l) => l.members));
     view.innerHTML = html`
       <div class="page-head"><div><h1>لوحة التحكم</h1><p>مرحباً ${u.full_name}${!ab && u.line ? " — " + u.line.name : ""}</p></div>
-        <div class="row"><a class="btn" href="#/scan">${icon("scan")} مسح الحضور</a><a class="btn ghost" href="#/members?add=1">${icon("plus")} إضافة عضو</a>
+        <div class="row"><a class="btn" href="#/scan" ${App.can("attendance","add")||App.state.user.role==="line_supervisor"?"":"hidden"}>${icon("scan")} مسح الحضور</a><a class="btn ghost" href="#/members?add=1" ${App.can("members","add")?"":"hidden"}>${icon("plus")} إضافة عضو</a>
         <button class="icon-btn" id="rf" title="تحديث" aria-label="تحديث">${icon("refresh")}</button></div></div>
       <div class="tiles">
         <div class="tile"><div class="k">${icon("users")} ${ab ? "إجمالي الأعضاء المسجلين" : "أعضاء خطك"}</div><div class="v">${s.members_total}</div></div>
@@ -104,7 +112,7 @@
       const [{ lines }, { supervisors }] = await Promise.all([api("/lines"), api("/supervisors")]);
       const orphan = supervisors.filter((s) => !s.line_id);
       view.innerHTML = html`<div class="page-head"><div><h1>المشرفون والخطوط</h1><p>إضافة مشرفي الخطوط وإدارة حساباتهم وخطوطهم</p></div>
-        <div class="row"><button class="btn" id="addsup">${icon("plus")} إضافة مشرف وخط</button><button class="btn ghost" id="addline">${icon("plus")} خط بدون مشرف</button></div></div>
+        <div class="row"><button class="btn" id="addsup" ${App.can("supervisors","add")?"":"hidden"}>${icon("plus")} إضافة مشرف وخط</button><button class="btn ghost" id="addline" ${App.can("lines","add")?"":"hidden"}>${icon("plus")} خط بدون مشرف</button></div></div>
         <div class="table-wrap"><table class="t stack-m"><thead><tr><th>الخط</th><th>المنطقة</th><th>المشرف</th><th class="c">الأعضاء</th><th class="c">الحالة</th><th></th></tr></thead><tbody>
         ${lines.map((l) => html`<tr><td class="first" data-l="الخط"><b>${l.name}</b></td><td data-l="المنطقة">${l.region || "—"}</td>
           <td data-l="المشرف">${l.supervisor_id ? html`<div class="who-cell">${App.avatar(l.supervisor_has_photo ? `/api/users/${l.supervisor_id}/photo` : null, l.supervisor_name, "sm")}<div><b>${l.supervisor_name}</b><span class="num" dir="ltr">${App.fmtPhone(l.supervisor_phone)}</span></div></div>` : html`<span class="muted">بلا مشرف</span>`}</td>
@@ -185,7 +193,7 @@
       });
     }
     await load();
-  }, { roles: ["abbot"] });
+  }, { roles: ["abbot", "official"], perm: [["supervisors", "view"]] });
 
   // ============ الملف الشخصي
   App.route("/profile", async (view) => {
@@ -237,12 +245,12 @@
       await api("/events/" + f.dataset.id, { method: "PUT", body: { event_date: fd.get("event_date") || "", notes: fieldVal(fd, "notes"), is_open: fd.has("is_open") } });
       await App.events(true); toast("تم حفظ المناسبة");
     }));
-  }, { roles: ["abbot"] });
+  }, { roles: ["abbot", "official"], perm: [["events", "view"]] });
 
   // ============ التقارير
   App.route("/reports", async (view, q) => {
     App.setTitle("التقارير");
-    const ab = App.state.user.role === "abbot";
+    const ab = App.state.user.role !== "line_supervisor";
     const [events, lines] = await Promise.all([App.events(), App.lines()]);
     let tab = ["event", "line", "summary"].includes(q.tab) ? q.tab : "event";
     let eventId = q.event || events[0].id, lineId = q.line || (ab ? "" : lines[0] && lines[0].id) || (lines[0] && lines[0].id) || "";

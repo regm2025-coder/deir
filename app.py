@@ -157,6 +157,7 @@ def init_db():
         for i, n in enumerate(names, 1):
             c.execute("INSERT INTO events(id, name) VALUES (?, ?)", (i, n))
     c.execute("INSERT INTO settings(key, value) VALUES ('monastery_name', 'الدير') ON CONFLICT(key) DO NOTHING")
+    seed_org(c)
     c.close()
 
 
@@ -429,10 +430,16 @@ def abbot_required(f):
     @wraps(f)
     @login_required
     def w(*a, **k):
-        if current_user()["role"] != "abbot":
+        u = current_user()
+        if u["role"] != "abbot" and not (u["role"] == "official" and request.endpoint in PERM_MAP):
             raise ApiError("هذه العملية لمشرف الدير فقط", 403)
         return f(*a, **k)
     return w
+
+
+def full_scope(u):
+    """من يرى كل الخطوط (مشرف الدير والمسؤولون بعد التحقق من صلاحيتهم). مشرف الخط مقيَّد بخطه."""
+    return u["role"] in ("abbot", "official")
 
 
 def user_line(u):
@@ -441,7 +448,7 @@ def user_line(u):
 
 def scope_sql(u, alias="m"):
     """شرط تقييد الأعضاء حسب صلاحية المستخدم."""
-    if u["role"] == "abbot":
+    if full_scope(u):
         return "1=1", []
     ln = user_line(u)
     if not ln:
@@ -450,7 +457,7 @@ def scope_sql(u, alias="m"):
 
 
 def can_access_member(u, member):
-    if u["role"] == "abbot":
+    if full_scope(u):
         return True
     ln = user_line(u)
     return bool(ln and ln["id"] == member["line_id"])
@@ -462,6 +469,7 @@ def user_public(u):
         "id": u["id"], "username": u["username"], "phone": u["phone"], "role": u["role"], "full_name": u["full_name"],
         "has_photo": bool(u["photo"]), "must_change_password": bool(u["must_change_password"]),
         "line": {"id": ln["id"], "name": ln["name"], "region": ln["region"]} if ln else None,
+        **org_public(u),
     }
 
 
@@ -757,7 +765,7 @@ def line_rows(u):
                     (SELECT COUNT(*) FROM members m WHERE m.line_id = l.id AND m.active = 1) AS members_count
              FROM lines l LEFT JOIN users su ON su.id = l.supervisor_id"""
     params = []
-    if u["role"] != "abbot":
+    if not full_scope(u):
         sql += " WHERE l.supervisor_id = ?"
         params.append(u["id"])
     sql += " ORDER BY l.name"
@@ -962,7 +970,7 @@ def api_user_photo(uid):
     r = db().execute("SELECT id, photo, role FROM users WHERE id = ?", (uid,)).fetchone()
     if not r:
         raise ApiError("غير موجود", 404)
-    if u["role"] != "abbot" and u["id"] != uid:
+    if not full_scope(u) and u["id"] != uid:
         raise ApiError("غير مسموح", 403)
     return photo_response(r["photo"])
 
@@ -1045,7 +1053,7 @@ def parse_member_form(u, existing=None):
         raise ApiError("اكتب الاسم الكامل (اسمان على الأقل)")
     region = clean(f.get("region"), 80, "المنطقة")
     age = to_int(f.get("age"), "العمر", 1, 120)
-    if u["role"] == "abbot":
+    if full_scope(u):
         line_id = to_int(f.get("line_id", existing["line_id"] if existing else ""), "الخط")
         if not db().execute("SELECT 1 FROM lines WHERE id = ?", (line_id,)).fetchone():
             raise ApiError("الخط غير موجود", 404)
@@ -1451,7 +1459,7 @@ def api_stats():
 
 def resolve_line_scope(u, line_id):
     """يعيد معرّف الخط المسموح للتقرير (الخط الخاص بالمشرف دائماً)."""
-    if u["role"] == "abbot":
+    if full_scope(u):
         return int(line_id) if line_id else None
     ln = user_line(u)
     if not ln:
@@ -1517,7 +1525,7 @@ def summary_report(u):
         """SELECT l.id, l.name, l.region, su.full_name AS supervisor_name,
                   (SELECT COUNT(*) FROM members m WHERE m.line_id = l.id AND m.active = 1) AS members
            FROM lines l LEFT JOIN users su ON su.id = l.supervisor_id ORDER BY l.name""")]
-    if u["role"] != "abbot":
+    if not full_scope(u):
         ln = user_line(u)
         lines = [x for x in lines if ln and x["id"] == ln["id"]]
     cnt = {}
@@ -1681,6 +1689,442 @@ def api_export_summary(fmt):
 def audit_export(kind, ident, fmt):
     with tx():
         audit("export", kind, ident, {"format": fmt})
+
+
+# ------------------------------------------------------------------ الهيكل الإداري والصلاحيات المرنة
+_ALL = ["view", "add", "edit", "delete", "print", "approve"]
+SECTIONS = [  # (الرمز، الاسم، الإجراءات المتاحة في هذا القسم)
+    ("members", "الأعضاء والمستفيدون", ["view", "add", "edit", "print"]),
+    ("lines", "الخطوط", ["view", "add", "edit", "print"]),
+    ("squares", "المربعات", _ALL),
+    ("feeding", "مواقع التغذية", _ALL),
+    ("events", "المناسبات", ["view", "edit", "print"]),
+    ("attendance", "تسجيل الحضور ومسح QR", ["view", "add", "delete", "print"]),
+    ("reports", "التقارير والإحصائيات", ["view", "print"]),
+    ("minutes", "محاضر الاجتماعات", _ALL),
+    ("decisions", "القرارات والتوصيات", _ALL),
+    ("tasks", "المهام والمتابعة", _ALL),
+    ("services", "الخدمات والتجهيزات", _ALL),
+    ("supervisors", "مشرفو الخطوط", ["view", "add", "edit"]),
+    ("org", "الهيكل الإداري", ["view", "add", "edit", "delete"]),
+]
+SECTION_LABEL = {c: l for c, l, _ in SECTIONS}
+SECTION_ACTIONS = {c: a for c, _, a in SECTIONS}
+ACTION_LABELS = {"view": "الاطلاع", "add": "الإضافة", "edit": "التعديل", "delete": "الحذف", "print": "الطباعة والتصدير", "approve": "الاعتماد"}
+DEPARTMENTS = [  # (الرمز، الاسم، ملاحظة)
+    ("general", "الإشراف العام", ""),
+    ("advisory", "اللجنة الاستشارية والمرجعية", ""),
+    ("lines", "قسم الخطوط", ""),
+    ("services", "قسم الخدمات", "إدارة مواقع التغذية تتبع قسم الخدمات، وليست تابعة مباشرة للجنة الدير."),
+    ("squares", "المربعات", ""),
+    ("followup", "المتابعة", ""),
+]
+ORG_POSITIONS = [  # (code, title, department)
+    ("general_supervisor", "المشرف العام للدير", "general"),
+    ("deputy_general", "نائب المشرف العام", "general"),
+    ("advisory_member", "عضو اللجنة الاستشارية والمرجعية", "advisory"),
+    ("lines_supervisor", "مشرف الخطوط", "lines"),
+    ("lines_deputy", "نائب مشرف الخطوط", "lines"),
+    ("feeding_supervisor", "مشرف مواقع التغذية", "services"),
+    ("feeding_deputy", "نائب مشرف مواقع التغذية", "services"),
+    ("squares_supervisor", "مشرف المربعات", "squares"),
+    ("followup_officer", "مسؤول المتابعة", "followup"),
+]
+ORG_PEOPLE = [  # (الاسم، [رموز المناصب]) — الشخص الواحد يحمل عدة مناصب بسجل واحد
+    ("عبد الله هادي منصور", ["general_supervisor"]),
+    ("صالح محفوظ بريك", ["deputy_general", "advisory_member"]),
+    ("حسن مصطفى بنسميط", ["advisory_member"]),
+    ("خالد هود باجبير", ["advisory_member", "feeding_supervisor"]),
+    ("سالم عبدالله بافضل", ["advisory_member"]),
+    ("صبري مبارك باعوضان", ["lines_supervisor"]),
+    ("حسين بن علي بريك", ["lines_deputy", "followup_officer"]),
+    ("فاضل محمد بافضل أبو سقاف", ["feeding_deputy"]),
+    ("علي عبد الله الدويله بافضل", ["squares_supervisor"]),
+]
+
+
+def seed_org(d):
+    """يزرع الهيكل الإداري مرة واحدة فقط (لا يعيد زرعه إن عدّله مشرف الدير أو حذف منه)."""
+    if d.execute("SELECT 1 FROM settings WHERE key = 'org_seeded'").fetchone():
+        return
+    ids = {}
+    for i, (code, title, dept) in enumerate(ORG_POSITIONS, 1):
+        row = d.execute("SELECT id FROM org_positions WHERE code = ?", (code,)).fetchone()
+        ids[code] = row["id"] if row else d.execute("INSERT INTO org_positions(code, title, department, sort_order) VALUES (?,?,?,?)", (code, title, dept, i)).lastrowid
+    for name, codes in ORG_PEOPLE:
+        row = d.execute("SELECT id FROM officials WHERE lower(full_name) = lower(?)", (name,)).fetchone()
+        oid = row["id"] if row else d.execute("INSERT INTO officials(full_name) VALUES (?)", (name,)).lastrowid
+        for c in codes:
+            if not d.execute("SELECT 1 FROM official_positions WHERE official_id = ? AND position_id = ?", (oid, ids[c])).fetchone():
+                d.execute("INSERT INTO official_positions(official_id, position_id) VALUES (?, ?)", (oid, ids[c]))
+    d.execute("INSERT INTO settings(key, value) VALUES ('org_seeded', '1')")
+
+
+def perm_set(u):
+    """مجموعة {(القسم، الإجراء)} الممنوحة لمسؤول (مفعّل فقط). لغير المسؤولين: فارغة."""
+    cache = g.get("_perm_cache")
+    if cache and cache[0] == u["id"]:
+        return cache[1]
+    out = set()
+    if u["role"] == "official":
+        for r in db().execute("SELECT p.section, p.action FROM official_permissions p JOIN officials o ON o.id = p.official_id "
+                              "WHERE o.user_id = ? AND o.active = 1", (u["id"],)):
+            out.add((r["section"], r["action"]))
+    g._perm_cache = (u["id"], out)
+    return out
+
+
+def can(section, action="view", u=None):
+    """هل يملك المستخدم الإجراء؟ مشرف الدير: نعم دائماً. المسؤول: بالمنح فقط، ولا إجراء بلا «الاطلاع» في القسم نفسه."""
+    u = u or current_user()
+    if not u:
+        return False
+    if u["role"] == "abbot":
+        return True
+    if u["role"] != "official":
+        return False
+    ps = perm_set(u)
+    return (section, action) in ps and (action == "view" or (section, "view") in ps)
+
+
+def need(section, action="view"):
+    if not can(section, action):
+        raise ApiError(f"ليست لديك صلاحية «{ACTION_LABELS[action]}» في قسم «{SECTION_LABEL[section]}»", 403)
+
+
+def org_public(u):
+    """ما يحتاجه الواجهة: صلاحيات المسؤول ومناصبه (لا أسرار)."""
+    if u["role"] == "abbot":
+        return {"perms": {"*": True}, "official": None}
+    if u["role"] != "official":
+        return {"perms": {}, "official": None}
+    perms = {}
+    for sec, act in perm_set(u):
+        if can(sec, act, u):
+            perms.setdefault(sec, []).append(act)
+    o = db().execute("SELECT id FROM officials WHERE user_id = ?", (u["id"],)).fetchone()
+    titles = []
+    if o:
+        titles = [r["title"] for r in db().execute("SELECT p.title FROM official_positions op JOIN org_positions p ON p.id = op.position_id "
+                                                   "WHERE op.official_id = ? ORDER BY p.sort_order", (o["id"],))]
+    return {"perms": perms, "official": {"id": o["id"] if o else None, "positions": titles}}
+
+
+# خريطة النقاط: من يصل إليها من المسؤولين وبأي صلاحية (أي واحدة من البدائل تكفي). أي نقطة غير مذكورة محجوبة عن المسؤولين.
+# (api_lines متاحة لشاشات الأعضاء والمسح والتقارير لأنها تحتاج قائمة الخطوط)
+PERM_MAP = {
+    "api_lines": [("lines", "view"), ("members", "view"), ("attendance", "add"), ("reports", "view")], "api_line_create": [("lines", "add")], "api_line_update": [("lines", "edit")],
+    "api_supervisors": [("supervisors", "view")], "api_supervisor_create": [("supervisors", "add")],
+    "api_supervisor_update": [("supervisors", "edit")], "api_supervisor_photo": [("supervisors", "edit")],
+    "api_members": [("members", "view")], "api_regions": [("members", "view")], "api_member": [("members", "view")],
+    "api_member_create": [("members", "add")], "api_member_update": [("members", "edit")], "api_member_active": [("members", "edit")],
+    "api_member_attendance": [("members", "view")], "api_member_photo": [("members", "view")], "api_cards": [("members", "print")],
+    "api_events": [("events", "view"), ("attendance", "view"), ("attendance", "add")], "api_event_update": [("events", "edit")],
+    "api_scan": [("attendance", "add")], "api_attendance_delete": [("attendance", "delete")],
+    "api_stats": [("reports", "view")], "api_report_event": [("reports", "view")], "api_report_line": [("reports", "view")],
+    "api_report_summary": [("reports", "view")],
+    "api_export_event": [("reports", "print")], "api_export_line": [("reports", "print")], "api_export_summary": [("reports", "print")],
+    "api_org": [("org", "view")], "api_org_official_create": [("org", "add")], "api_org_official_update": [("org", "edit")],
+    "api_org_official_delete": [("org", "delete")], "api_org_position_create": [("org", "add")],
+}
+OFFICIAL_SELF = {"api_session", "api_logout", "api_password", "api_profile", "api_profile_photo", "api_user_photo", "api_ping",
+                 "api_login", "api_setup", "api_logo"}
+
+
+@app.before_request
+def official_gate():
+    """الفرض على الخادم: المسؤول لا يصل إلا إلى نقاط منحه إياها مشرف الدير (إخفاء الأزرار لا يكفي)."""
+    if not request.path.startswith("/api/"):
+        return None
+    u = current_user()
+    if not u or u["role"] != "official" or request.endpoint in OFFICIAL_SELF:
+        return None
+    alts = PERM_MAP.get(request.endpoint)
+    if alts is None:
+        raise ApiError("هذه العملية لمشرف الدير فقط", 403)
+    if not any(can(s_, a_, u) for s_, a_ in alts):
+        need(*alts[0])
+    return None
+
+
+def _position_ids(raw):
+    if not isinstance(raw, list):
+        raise ApiError("المناصب غير صالحة")
+    ids = []
+    for x in raw[:20]:
+        pid = to_int(x, "المنصب")
+        if not db().execute("SELECT 1 FROM org_positions WHERE id = ?", (pid,)).fetchone():
+            raise ApiError("منصب غير موجود", 404)
+        if pid not in ids:
+            ids.append(pid)
+    return ids
+
+
+def official_dict(r, d, admin):
+    pos = [x["position_id"] for x in d.execute("SELECT position_id FROM official_positions WHERE official_id = ?", (r["id"],))]
+    out = {"id": r["id"], "full_name": r["full_name"], "active": bool(r["active"]), "position_ids": pos,
+           "has_account": r["user_id"] is not None}
+    if admin:
+        out["phone"] = r["phone"]
+        if r["user_id"]:
+            a = d.execute("SELECT active, must_change_password FROM users WHERE id = ?", (r["user_id"],)).fetchone()
+            out["account"] = {"active": bool(a["active"]), "must_change_password": bool(a["must_change_password"])} if a else None
+    return out
+
+
+@app.get("/api/org")
+@login_required
+def api_org():
+    u = current_user()
+    need("org", "view")
+    d = db()
+    pos = d.execute("SELECT * FROM org_positions ORDER BY sort_order, id").fetchall()
+    offs = d.execute("SELECT * FROM officials ORDER BY id").fetchall()
+    admin = can("org", "edit", u)
+    odicts = {o["id"]: official_dict(o, d, admin) for o in offs}
+    depts = []
+    for code, label, note in DEPARTMENTS:
+        plist = []
+        for p in pos:
+            if p["department"] != code:
+                continue
+            holders = [{"id": o["id"], "full_name": o["full_name"], "active": bool(o["active"])} for o in offs if p["id"] in odicts[o["id"]]["position_ids"]]
+            plist.append({"id": p["id"], "title": p["title"], "holders": holders})
+        depts.append({"code": code, "label": label, "note": note, "positions": plist})
+    return jsonify({"departments": depts, "officials": list(odicts.values()),
+                    "positions": [{"id": p["id"], "title": p["title"], "department": p["department"]} for p in pos],
+                    "can": {a: can("org", a, u) for a in ("add", "edit", "delete")}, "is_general": u["role"] == "abbot"})
+
+
+@app.post("/api/org/officials")
+@login_required
+def api_org_official_create():
+    data = body()
+    full_name = clean(data.get("full_name"), 120, "اسم المسؤول")
+    if len(full_name.split()) < 2:
+        raise ApiError("اكتب الاسم الكامل (اسمان على الأقل)")
+    pids = _position_ids(data.get("position_ids", []))
+    try:
+        with tx() as d:
+            oid = d.execute("INSERT INTO officials(full_name, created_by) VALUES (?, ?)", (full_name, current_user()["id"])).lastrowid
+            for pid in pids:
+                d.execute("INSERT INTO official_positions(official_id, position_id) VALUES (?, ?)", (oid, pid))
+            audit("org.official.create", "official", oid, {"full_name": full_name, "position_ids": pids})
+    except DB.IntegrityError:
+        raise ApiError("هذا المسؤول مسجّل مسبقاً بالاسم نفسه", 409)
+    return jsonify({"ok": True, "id": oid}), 201
+
+
+@app.put("/api/org/officials/<int:oid>")
+@login_required
+def api_org_official_update(oid):
+    data = body()
+    d = db()
+    o = d.execute("SELECT * FROM officials WHERE id = ?", (oid,)).fetchone()
+    if not o:
+        raise ApiError("المسؤول غير موجود", 404)
+    full_name = clean(data.get("full_name", o["full_name"]), 120, "اسم المسؤول")
+    active = 1 if data.get("active", bool(o["active"])) else 0
+    pids = _position_ids(data["position_ids"]) if "position_ids" in data else None
+    try:
+        with tx() as t:
+            old = [x["position_id"] for x in t.execute("SELECT position_id FROM official_positions WHERE official_id = ?", (oid,))]
+            t.execute("UPDATE officials SET full_name = ?, active = ? WHERE id = ?", (full_name, active, oid))
+            if pids is not None:
+                t.execute("DELETE FROM official_positions WHERE official_id = ?", (oid,))
+                for pid in pids:
+                    t.execute("INSERT INTO official_positions(official_id, position_id) VALUES (?, ?)", (oid, pid))
+            if o["user_id"] and active != o["active"]:  # تعطيل المسؤول يوقف دخوله أيضاً
+                t.execute("UPDATE users SET active = ? WHERE id = ?", (active, o["user_id"]))
+            audit("org.official.update", "official", oid, {"full_name": full_name, "active": active,
+                  "positions_before": old, "positions_after": pids if pids is not None else old})
+    except DB.IntegrityError:
+        raise ApiError("يوجد مسؤول آخر بالاسم نفسه", 409)
+    return jsonify({"ok": True})
+
+
+@app.delete("/api/org/officials/<int:oid>")
+@login_required
+def api_org_official_delete(oid):
+    d = db()
+    o = d.execute("SELECT * FROM officials WHERE id = ?", (oid,)).fetchone()
+    if not o:
+        raise ApiError("المسؤول غير موجود", 404)
+    if o["user_id"]:
+        raise ApiError("للمسؤول حساب دخول. عطّله بدلاً من حذفه", 409)
+    with tx() as t:
+        t.execute("DELETE FROM official_permissions WHERE official_id = ?", (oid,))
+        t.execute("DELETE FROM official_positions WHERE official_id = ?", (oid,))
+        t.execute("DELETE FROM officials WHERE id = ?", (oid,))
+        audit("org.official.delete", "official", oid, {"full_name": o["full_name"]})
+    return jsonify({"ok": True})
+
+
+@app.post("/api/org/positions")
+@login_required
+def api_org_position_create():
+    data = body()
+    title = clean(data.get("title"), 80, "اسم المنصب")
+    dept = data.get("department")
+    if dept not in [c for c, _, _ in DEPARTMENTS]:
+        raise ApiError("القسم غير صالح")
+    with tx() as d:
+        mx = d.execute("SELECT COALESCE(MAX(sort_order), 0) FROM org_positions").fetchone()[0]
+        pid = d.execute("INSERT INTO org_positions(code, title, department, sort_order) VALUES (?,?,?,?)",
+                        ("custom_" + secrets.token_hex(4), title, dept, mx + 1)).lastrowid
+        audit("org.position.create", "position", pid, {"title": title, "department": dept})
+    return jsonify({"ok": True, "id": pid}), 201
+
+
+# ---- حسابات دخول المسؤولين (مشرف الدير فقط)
+@app.post("/api/org/officials/<int:oid>/account")
+@abbot_required
+def api_org_account_create(oid):
+    data = body()
+    d = db()
+    o = d.execute("SELECT * FROM officials WHERE id = ?", (oid,)).fetchone()
+    if not o:
+        raise ApiError("المسؤول غير موجود", 404)
+    if o["user_id"]:
+        raise ApiError("للمسؤول حساب دخول بالفعل", 409)
+    phone = phone_check(data.get("phone"))
+    pw = data.get("password")
+    check_password_rules(pw, phone)
+    try:
+        with tx() as t:
+            uid = t.execute("INSERT INTO users(username, phone, password_hash, role, full_name, must_change_password, created_by) "
+                            "VALUES (?,?,?, 'official', ?, 1, ?)",
+                            (phone, phone, generate_password_hash(pw), o["full_name"], current_user()["id"])).lastrowid
+            t.execute("UPDATE officials SET user_id = ?, phone = ? WHERE id = ?", (uid, phone, oid))
+            audit("org.account.create", "official", oid, {"phone": phone, "user_id": uid})
+    except DB.IntegrityError as e:
+        if "users." in str(e):
+            raise ApiError("رقم الجوال مسجّل لحساب آخر", 409)
+        raise
+    return jsonify({"ok": True, "user_id": uid}), 201
+
+
+@app.put("/api/org/officials/<int:oid>/account")
+@abbot_required
+def api_org_account_update(oid):
+    data = body()
+    d = db()
+    o = d.execute("SELECT * FROM officials WHERE id = ?", (oid,)).fetchone()
+    if not o or not o["user_id"]:
+        raise ApiError("لا يوجد حساب لهذا المسؤول", 404)
+    fields, changes = {}, {}
+    if "active" in data:
+        fields["active"] = 1 if data["active"] else 0
+        changes["active"] = fields["active"]
+    if data.get("phone"):
+        fields["phone"] = fields["username"] = phone_check(data["phone"])
+        changes["phone"] = fields["phone"]
+    if data.get("new_password"):
+        check_password_rules(data["new_password"], fields.get("phone") or o["phone"] or "")
+        fields["password_hash"] = generate_password_hash(data["new_password"])
+        fields["must_change_password"] = 1
+        changes["password_reset"] = True
+    if not fields:
+        raise ApiError("لا توجد تغييرات")
+    try:
+        with tx() as t:
+            t.execute("UPDATE users SET " + ", ".join(f"{k} = ?" for k in fields) + " WHERE id = ?", (*fields.values(), o["user_id"]))
+            if "phone" in fields:
+                t.execute("UPDATE officials SET phone = ? WHERE id = ?", (fields["phone"], oid))
+            audit("org.account.update", "official", oid, changes)
+    except DB.IntegrityError:
+        raise ApiError("رقم الجوال مسجّل لحساب آخر", 409)
+    return jsonify({"ok": True})
+
+
+# ---- إدارة الصلاحيات (المشرف العام فقط — لا يستطيع أي مسؤول منح نفسه أو غيره شيئاً)
+def grants_of(d, oid):
+    out = {}
+    for r in d.execute("SELECT section, action FROM official_permissions WHERE official_id = ? ORDER BY section", (oid,)):
+        out.setdefault(r["section"], []).append(r["action"])
+    return out
+
+
+def normalize_actions(section, actions):
+    allowed = SECTION_ACTIONS[section]
+    s_ = {a for a in actions if a in allowed}
+    if s_ and "view" not in s_:
+        s_.add("view")  # لا تعديل ولا إضافة بلا اطلاع
+    return s_
+
+
+@app.get("/api/permissions")
+@abbot_required
+def api_permissions():
+    d = db()
+    offs = d.execute("SELECT * FROM officials ORDER BY id").fetchall()
+    pos = {p["id"]: p["title"] for p in d.execute("SELECT id, title FROM org_positions")}
+    res = []
+    for o in offs:
+        od = official_dict(o, d, True)
+        res.append({"id": o["id"], "full_name": o["full_name"], "active": bool(o["active"]), "has_account": od["has_account"],
+                    "account": od.get("account"), "phone": o["phone"],
+                    "positions": [pos[i] for i in od["position_ids"] if i in pos], "grants": grants_of(d, o["id"])})
+    return jsonify({"sections": [{"code": c, "label": l, "actions": a} for c, l, a in SECTIONS], "actions": ACTION_LABELS, "officials": res})
+
+
+@app.get("/api/permissions/log")
+@abbot_required
+def api_permissions_log():
+    rows = db().execute("SELECT ts, username, action, entity_id, details FROM audit_log WHERE action LIKE 'permissions.%' ORDER BY id DESC LIMIT 60").fetchall()
+    out = []
+    for r in rows:
+        try:
+            det = json.loads(r["details"] or "{}")
+        except ValueError:
+            det = {}
+        out.append({"ts": r["ts"], "by": r["username"], "official_id": r["entity_id"], "action": r["action"], **det})
+    return jsonify({"items": out})
+
+
+@app.put("/api/permissions/<int:oid>")
+@abbot_required
+def api_permissions_set(oid):
+    data = body()
+    u = current_user()
+    d = db()
+    o = d.execute("SELECT * FROM officials WHERE id = ?", (oid,)).fetchone()
+    if not o:
+        raise ApiError("المسؤول غير موجود", 404)
+    if o["user_id"] == u["id"]:
+        raise ApiError("لا يمكن تعديل صلاحيات حسابك", 403)
+    want = {}
+    if "preset" in data:
+        p = data["preset"]
+        if p not in ("none", "view", "all"):
+            raise ApiError("خيار غير صالح")
+        for c, _, acts in SECTIONS:
+            want[c] = set() if p == "none" else ({"view"} if p == "view" else set(acts))
+    else:
+        sec = data.get("section")
+        if sec not in SECTION_ACTIONS:
+            raise ApiError("القسم غير صالح")
+        acts = data.get("actions")
+        if not isinstance(acts, list) or any(a not in ACTION_LABELS for a in acts):
+            raise ApiError("الإجراءات غير صالحة")
+        want[sec] = set(acts)
+    with tx() as t:
+        cur = grants_of(t, oid)
+        for sec, acts in want.items():
+            new = normalize_actions(sec, acts)
+            old = set(cur.get(sec, []))
+            add, rem = sorted(new - old), sorted(old - new)
+            if not add and not rem:
+                continue
+            for a in rem:
+                t.execute("DELETE FROM official_permissions WHERE official_id = ? AND section = ? AND action = ?", (oid, sec, a))
+            for a in add:
+                t.execute("INSERT INTO official_permissions(official_id, section, action, granted_by, granted_at) VALUES (?,?,?,?,?)",
+                          (oid, sec, a, u["id"], now_iso()))
+            audit("permissions.change", "official", oid, {"official": o["full_name"], "section": sec, "section_label": SECTION_LABEL[sec],
+                                                          "added": [ACTION_LABELS[a] for a in add], "removed": [ACTION_LABELS[a] for a in rem]})
+        grants = grants_of(t, oid)
+    return jsonify({"ok": True, "grants": grants})
 
 
 # ------------------------------------------------------------------ سجل العمليات

@@ -22,6 +22,8 @@
     scan: '<path d="M4 8V5a1 1 0 011-1h3M16 4h3a1 1 0 011 1v3M20 16v3a1 1 0 01-1 1h-3M8 20H5a1 1 0 01-1-1v-3"/><path d="M4 12h16"/>',
     calendar: '<rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M8 3v4M16 3v4M3.5 10h17"/>',
     chart: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
+    org: '<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5V13M12 13H5v3.5M12 13h7v3.5"/>',
+    key: '<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16 7l3 3M14 9l2 2"/>',
     shield: '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/>',
     user: '<circle cx="12" cy="8" r="4"/><path d="M4 21c.5-4.5 4-7 8-7s7.5 2.5 8 7"/>',
     log: '<path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/>',
@@ -87,7 +89,7 @@
     else if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
     let r;
     try { r = await fetch("/api" + path, opts); }
-    catch { throw new ApiError("تعذّر الاتصال بالخادم. تحقق من الإنترنت وحاول مرة أخرى.", 0); }
+    catch { throw new ApiError(navigator.onLine === false ? "لا يوجد اتصال بالإنترنت. دخول مشرف الدير والمسؤولين يتطلب الإنترنت؛ مشرف الخط يستطيع الدخول دون اتصال بعد دخوله مرة واحدة." : "تعذّر الاتصال بالخادم. تحقق من الإنترنت وحاول مرة أخرى.", 0); }
     let data = {};
     try { data = await r.json(); } catch { /* غير JSON */ }
     if (!r.ok) {
@@ -189,13 +191,28 @@
   };
   App.go = (h) => { if (location.hash === h) route(); else location.hash = h; };
 
+  // الصلاحيات: مشرف الدير كل شيء؛ المسؤول بحسب ما مُنح؛ مشرف الخط بنطاق خطه (الخادم هو المرجع، هذا للعرض فقط)
+  App.can = (sec, act = "view") => {
+    const u = App.state.user; if (!u) return false;
+    if (u.role === "abbot") return true;
+    if (u.role !== "official") return false;
+    const p = (u.perms || {})[sec] || [];
+    return p.includes(act);
+  };
+  const allowed = (n, u) => {
+    if (n.roles && !n.roles.includes(u.role)) return false;
+    if (u.role === "official" && n.perm && !n.perm.some(([s, a]) => App.can(s, a))) return false;
+    return true;
+  };
   const NAV = [
     { path: "/dashboard", label: "لوحة التحكم", icon: "home" },
-    { path: "/members", label: "الأعضاء", icon: "users" },
-    { path: "/scan", label: "مسح الحضور", icon: "scan" },
-    { path: "/reports", label: "التقارير", icon: "chart" },
-    { path: "/supervisors", label: "المشرفون والخطوط", icon: "shield", roles: ["abbot"] },
-    { path: "/events", label: "المناسبات", icon: "calendar", roles: ["abbot"] },
+    { path: "/members", label: "الأعضاء", icon: "users", perm: [["members", "view"]] },
+    { path: "/scan", label: "مسح الحضور", icon: "scan", perm: [["attendance", "add"]] },
+    { path: "/reports", label: "التقارير", icon: "chart", perm: [["reports", "view"]] },
+    { path: "/supervisors", label: "المشرفون والخطوط", icon: "shield", roles: ["abbot", "official"], perm: [["supervisors", "view"]] },
+    { path: "/events", label: "المناسبات", icon: "calendar", roles: ["abbot", "official"], perm: [["events", "view"]] },
+    { path: "/org", label: "الهيكل الإداري", icon: "org", roles: ["abbot", "official"], perm: [["org", "view"]] },
+    { path: "/permissions", label: "إدارة الصلاحيات", icon: "key", roles: ["abbot"] },
     { path: "/audit", label: "سجل العمليات", icon: "log", roles: ["abbot"] },
     { path: "/settings", label: "إعدادات الدير", icon: "settings", roles: ["abbot"] },
     { path: "/profile", label: "ملفي الشخصي", icon: "user" },
@@ -209,8 +226,8 @@
       const b = $(".brand b"); if (b) b.textContent = App.state.name;
       return;
     }
-    const nav = NAV.filter((n) => !n.roles || n.roles.includes(u.role));
-    const roleLabel = u.role === "abbot" ? "مشرف الدير" : `مشرف خط${u.line ? " — " + u.line.name : ""}`;
+    const nav = NAV.filter((n) => allowed(n, u));
+    const roleLabel = u.role === "abbot" ? "مشرف الدير" : u.role === "official" ? ((u.official && u.official.positions.join(" • ")) || "مسؤول") : `مشرف خط${u.line ? " — " + u.line.name : ""}`;
     $("#app").innerHTML = html`<div class="app" data-uid="${u.id}">
       <div class="scrim" data-act="drawer"></div>
       <aside class="sidebar no-print" aria-label="القائمة الرئيسية">
@@ -257,7 +274,7 @@
     $(".app").classList.toggle("offline-mode", !!App.state.offline);
     if (App.state.offline && path !== "/scan") { location.hash = "#/scan"; return; } // دون إنترنت: المسح فقط
     const r = routes[path];
-    if (!r || (r.roles && !r.roles.includes(App.state.user.role))) { location.hash = "#/dashboard"; return; }
+    if (!r || !allowed(r, App.state.user)) { location.hash = "#/dashboard"; return; }
     $$("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === path));
     const view = $("#view");
     view.innerHTML = '<div class="loading"><span class="spinner"></span></div>';

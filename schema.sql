@@ -6,12 +6,12 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL
 );
 
--- المستخدمون: مشرف الدير (abbot) ومشرفو الخطوط (line_supervisor)
+-- المستخدمون: مشرف الدير (abbot) ومشرفو الخطوط (line_supervisor) والمسؤولون (official: صلاحياتهم من جدول official_permissions)
 CREATE TABLE IF NOT EXISTS users (
   id                   INTEGER PRIMARY KEY AUTOINCREMENT,
   username             TEXT NOT NULL UNIQUE COLLATE NOCASE,
   password_hash        TEXT NOT NULL,                      -- scrypt/pbkdf2 مملّح، لا نص مكشوف
-  role                 TEXT NOT NULL CHECK (role IN ('abbot', 'line_supervisor')),
+  role                 TEXT NOT NULL CHECK (role IN ('abbot', 'line_supervisor', 'official')),
   full_name            TEXT NOT NULL,
   photo                TEXT,
   active               INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
@@ -163,3 +163,56 @@ BEGIN SELECT RAISE(ABORT, 'سجل المسح للإضافة فقط'); END;
 CREATE TRIGGER IF NOT EXISTS trg_scans_no_delete
 BEFORE DELETE ON attendance_scans
 BEGIN SELECT RAISE(ABORT, 'سجل المسح للإضافة فقط'); END;
+
+
+-- ===== الهيكل الإداري والصلاحيات المرنة =====
+CREATE TABLE IF NOT EXISTS org_positions (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  code       TEXT NOT NULL UNIQUE,
+  title      TEXT NOT NULL,
+  department TEXT NOT NULL CHECK (department IN ('general','advisory','lines','services','squares','followup')),
+  sort_order INTEGER NOT NULL DEFAULT 0
+);
+
+-- الشخص الواحد = سجل واحد مهما تعدّدت مناصبه (بلا حسابات مكررة)
+CREATE TABLE IF NOT EXISTS officials (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  full_name  TEXT NOT NULL,
+  phone      TEXT,
+  user_id    INTEGER UNIQUE REFERENCES users(id),
+  active     INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  created_by INTEGER REFERENCES users(id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_officials_name ON officials(lower(full_name));
+
+CREATE TABLE IF NOT EXISTS official_positions (
+  official_id INTEGER NOT NULL REFERENCES officials(id),
+  position_id INTEGER NOT NULL REFERENCES org_positions(id),
+  PRIMARY KEY (official_id, position_id)
+);
+
+-- وجود الصف = الصلاحية مفتوحة. المنح لا يملكه إلا مشرف الدير (يفرضه المشغّل أدناه حتى لو أخطأ كود التطبيق)
+CREATE TABLE IF NOT EXISTS official_permissions (
+  official_id INTEGER NOT NULL REFERENCES officials(id),
+  section     TEXT NOT NULL CHECK (section IN ('members','lines','squares','feeding','events','attendance','reports','minutes','decisions','tasks','services','supervisors','org')),
+  action      TEXT NOT NULL CHECK (action IN ('view','add','edit','delete','print','approve')),
+  granted_by  INTEGER NOT NULL REFERENCES users(id),
+  granted_at  TEXT NOT NULL,
+  PRIMARY KEY (official_id, section, action)
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_perm_only_abbot_grants
+BEFORE INSERT ON official_permissions
+WHEN (SELECT role FROM users WHERE id = NEW.granted_by) IS NOT 'abbot'
+BEGIN SELECT RAISE(ABORT, 'منح الصلاحيات لمشرف الدير فقط'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_official_account_role_ins
+BEFORE INSERT ON officials
+WHEN NEW.user_id IS NOT NULL AND (SELECT role FROM users WHERE id = NEW.user_id) IS NOT 'official'
+BEGIN SELECT RAISE(ABORT, 'حساب المسؤول يجب أن يكون من نوع مسؤول'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_official_account_role_upd
+BEFORE UPDATE OF user_id ON officials
+WHEN NEW.user_id IS NOT NULL AND (SELECT role FROM users WHERE id = NEW.user_id) IS NOT 'official'
+BEGIN SELECT RAISE(ABORT, 'حساب المسؤول يجب أن يكون من نوع مسؤول'); END;

@@ -256,3 +256,22 @@ table.t .c{text-align:center}
 .app.offline-mode .bottom-nav{grid-template-columns:1fr}
 @media (max-width:900px){.sync-chip{top:auto;bottom:calc(4.6rem + env(safe-area-inset-bottom,0px));inset-inline-start:.6rem}}
 @media print{.sync-chip{display:none!important}}
+
+/* الهيكل الإداري والصلاحيات */
+.org-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:1rem}
+.org-pos{padding:.55rem 0;border-top:1px dashed var(--gold-200)} .org-pos:first-of-type{border-top:0}
+.org-holders{display:flex;flex-wrap:wrap;gap:.35rem;margin-top:.3rem}
+.checks{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:.4rem}
+.chk{display:flex;align-items:center;gap:.5rem;font-weight:500;cursor:pointer}
+.perm-layout{display:grid;grid-template-columns:300px 1fr;gap:1rem;align-items:start}
+@media (max-width:860px){.perm-layout{grid-template-columns:1fr}}
+.perm-list{padding:.8rem}
+.perm-off{display:flex;flex-direction:column;align-items:flex-start;gap:.15rem;width:100%;text-align:right;background:#fff;border:1.5px solid var(--line);border-radius:12px;padding:.6rem .8rem;margin-bottom:.5rem;cursor:pointer;font:inherit}
+.perm-off.active{border-color:var(--gold-600);background:var(--gold-50);box-shadow:inset -4px 0 0 var(--gold-600)}
+.perm-table th,.perm-table td{text-align:center} .perm-table th:first-child,.perm-table td:first-child{text-align:right}
+.perm-table td.na{color:#c9c2ad}
+.tgl{min-width:4.6rem;border-radius:99px;border:1.5px solid;padding:.3rem .7rem;font:inherit;font-weight:700;font-size:.85rem;cursor:pointer}
+.tgl.on{background:var(--gold-600);border-color:var(--gold-600);color:#fff}
+.tgl.off{background:#fff;border-color:#d9d2bd;color:#8a8470}
+.link-btn{background:none;border:0;color:var(--gold-700);cursor:pointer;font:inherit;padding:0;text-decoration:underline}
+.plog{margin:0;padding:0 1.1rem;line-height:1.9}

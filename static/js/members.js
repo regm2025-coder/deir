@@ -7,22 +7,22 @@
 
   App.route("/members", async (view, q) => {
     App.setTitle("الأعضاء");
-    const u = App.state.user, ab = u.role === "abbot";
+    const u = App.state.user, ab = u.role !== "line_supervisor", cn = (a) => u.role === "line_supervisor" || App.can("members", a);
     const [lines, { regions }] = await Promise.all([App.lines(), api("/regions")]);
     const f = { q: "", line_id: q.line_id || "", region: "", status: "active", page: 1, per: 25 };
     const selected = new Set();
     let items = [], total = 0;
 
     view.innerHTML = html`<div class="page-head"><div><h1>الأعضاء</h1><p>${ab ? "كل الأعضاء في جميع الخطوط" : "أعضاء خطك: " + (u.line ? u.line.name : "")}</p></div>
-      <div class="row"><button class="btn" id="add">${icon("plus")} إضافة عضو</button></div></div>
+      <div class="row"><button class="btn" id="add" ${cn("add") ? "" : "hidden"}>${icon("plus")} إضافة عضو</button></div></div>
       <div class="toolbar">
         <div class="field wide"><label for="sq">بحث بالاسم أو رقم العضوية</label><input id="sq" class="input" type="search" placeholder="اكتب الاسم أو الرقم…" autocomplete="off"></div>
         ${ab ? html`<div class="field"><label for="sl">الخط</label><select id="sl" class="select"><option value="">كل الخطوط</option>${lines.map((l) => html`<option value="${l.id}" ${l.id == f.line_id ? "selected" : ""}>${l.name}</option>`)}</select></div>` : ""}
         <div class="field"><label for="sr">المنطقة</label><select id="sr" class="select"><option value="">كل المناطق</option>${regions.map((r) => html`<option>${r}</option>`)}</select></div>
         ${ab ? html`<div class="field"><label for="ss">الحالة</label><select id="ss" class="select"><option value="active">النشطون</option><option value="inactive">المعطّلون</option><option value="all">الكل</option></select></div>` : ""}
       </div>
-      <div class="row between" style="margin-bottom:.8rem"><div class="row"><button class="btn ghost sm" id="pr-sel" disabled>${icon("print")} طباعة بطاقات المحددين (<span id="sc">0</span>)</button>
-        <button class="btn ghost sm" id="pr-line">${icon("id")} طباعة كل بطاقات ${ab ? "الخط المختار" : "الخط"}</button></div><span class="muted small" id="tot"></span></div>
+      <div class="row between" style="margin-bottom:.8rem"><div class="row"><button class="btn ghost sm" id="pr-sel" disabled ${cn("print") ? "" : "hidden"}>${icon("print")} طباعة بطاقات المحددين (<span id="sc">0</span>)</button>
+        <button class="btn ghost sm" id="pr-line" ${cn("print") ? "" : "hidden"}>${icon("id")} طباعة كل بطاقات ${ab ? "الخط المختار" : "الخط"}</button></div><span class="muted small" id="tot"></span></div>
       <div id="list"></div>`.s;
 
     async function load() {
@@ -39,8 +39,8 @@
           <td class="first"><div class="who-cell">${App.avatar(App.memberPhoto(m), m.full_name)}<div><b>${m.full_name}</b>${m.active ? "" : html`<span class="badge err">معطّل</span>`}</div></div></td>
           <td data-l="رقم العضوية"><span class="num">${m.member_no}</span></td><td data-l="المنطقة">${m.region}</td><td class="c" data-l="العمر">${m.age}</td>
           <td data-l="الخط">${m.line_name}${m.supervisor_name ? html`<br><span class="small muted">${m.supervisor_name}</span>` : ""}</td>
-          <td><div class="row" style="gap:.35rem"><button class="btn sm ghost" data-view="${m.id}">${icon("eye")} عرض</button><button class="btn sm ghost" data-edit="${m.id}">${icon("edit")} تعديل</button>
-          ${m.active ? html`<a class="btn sm ghost" href="#/cards?ids=${m.id}">${icon("id")} بطاقة</a>` : ""}</div></td></tr>`)}</tbody></table></div>
+          <td><div class="row" style="gap:.35rem"><button class="btn sm ghost" data-view="${m.id}">${icon("eye")} عرض</button><button class="btn sm ghost" data-edit="${m.id}" ${cn("edit") ? "" : "hidden"}>${icon("edit")} تعديل</button>
+          ${m.active && cn("print") ? html`<a class="btn sm ghost" href="#/cards?ids=${m.id}">${icon("id")} بطاقة</a>` : ""}</div></td></tr>`)}</tbody></table></div>
         <div class="pager"><span class="muted small">صفحة ${f.page} من ${pages}</span><div class="row"><button class="btn sm ghost" id="pp" ${f.page <= 1 ? "disabled" : ""}>السابق</button><button class="btn sm ghost" id="np" ${f.page >= pages ? "disabled" : ""}>التالي</button></div></div>`
         : html`<div class="empty">${icon("users")}<p>${f.q || f.region || f.line_id ? "لا توجد نتائج مطابقة" : "لا يوجد أعضاء مسجلون بعد"}</p></div>`}`.s;
       const all = $("#all"); if (all) all.onchange = () => { items.forEach((i) => (all.checked ? selected.add(i.id) : selected.delete(i.id))); draw(); };
@@ -124,7 +124,7 @@
           <h3 style="margin:1.2rem 0 .6rem">سجل الحضور</h3><div class="table-wrap"><table class="t"><thead><tr><th>المناسبة</th><th class="c">الحضور</th><th>الوقت</th><th>سجّله</th></tr></thead><tbody>
           ${events.map((e) => html`<tr><td>${e.name}</td><td class="c">${e.scanned_at ? html`<span class="badge ok">حاضر</span>` : html`<span class="badge gray">لم يحضر</span>`}</td><td>${e.scanned_at ? App.fmtTime(e.scanned_at) : "—"}</td><td>${e.scanned_by_name || "—"}</td></tr>`)}</tbody></table></div>`,
         foot: html`${m.active ? html`<a class="btn" href="#/cards?ids=${m.id}" data-close>${icon("id")} طباعة البطاقة</a>` : ""}<button class="btn ghost" id="ed">${icon("edit")} تعديل</button>
-          ${ab ? html`<button class="btn ${m.active ? "danger" : "ghost"}" id="tg">${m.active ? "تعطيل العضو" : "إعادة تفعيل"}</button>` : ""}<button class="btn ghost" data-close>إغلاق</button>`,
+          ${ab && cn("edit") ? html`<button class="btn ${m.active ? "danger" : "ghost"}" id="tg">${m.active ? "تعطيل العضو" : "إعادة تفعيل"}</button>` : ""}<button class="btn ghost" data-close>إغلاق</button>`,
       });
       $("#ed", mod.el).onclick = () => { mod.close(); formModal(m); };
       const tg = $("#tg", mod.el);

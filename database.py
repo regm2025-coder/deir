@@ -13,7 +13,7 @@ URL = os.environ.get("DATABASE_URL", "").strip()
 BACKEND = "postgres" if URL else "sqlite"
 
 # الجداول التي لها عمود id يُعاد بعد INSERT ليعمل cursor.lastrowid كما في SQLite
-_ID_TABLES = {"users", "lines", "members", "events", "attendance", "audit_log", "login_attempts", "attendance_scans"}
+_ID_TABLES = {"users", "lines", "members", "events", "attendance", "audit_log", "login_attempts", "attendance_scans", "officials", "org_positions"}
 _INSERT_RE = re.compile(r"^\s*INSERT\s+INTO\s+([a-z_]+)", re.I)
 
 # أسماء القيود في PostgreSQL ← المفاتيح التي يبحث عنها app.py في رسالة الخطأ (كما في SQLite)
@@ -22,6 +22,7 @@ _CONSTRAINT_KEYS = {
     "uq_lines_name": "lines.name",
     "uq_lines_supervisor": "lines.supervisor_id",
     "uq_users_phone": "users.phone",
+    "uq_officials_name": "officials.full_name",
     "members_member_no_key": "members.member_no",
     "members_qr_token_key": "members.qr_token",
     "attendance_event_id_member_id_key": "attendance.event_id, attendance.member_id",
@@ -229,6 +230,35 @@ def connect(sqlite_path=None):
     return _SqliteConn(sqlite_path)
 
 
+def _sqlite_allow_official_role(conn):
+    """يوسّع قيد الدور في جدول users ليقبل 'official' دون فقد بيانات (إعادة بناء الجدول وفق إجراء SQLite الرسمي)."""
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'").fetchone()
+    if not row or "'official'" in row[0]:
+        return
+    old = row[0]
+    new = old.replace("CHECK (role IN ('abbot', 'line_supervisor'))", "CHECK (role IN ('abbot', 'line_supervisor', 'official'))")
+    new = re.sub(r'^CREATE TABLE\s+"?users"?', "CREATE TABLE users_new", new, count=1)
+    if "'official'" not in new or "users_new" not in new:
+        raise RuntimeError("تعذّر ترحيل جدول users: صيغة غير متوقعة")
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("PRAGMA legacy_alter_table = ON")  # لا يعيد فحص المشغّلات التي تشير إلى users أثناء إعادة التسمية
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(new)
+        conn.execute("INSERT INTO users_new SELECT * FROM users")
+        conn.execute("DROP TABLE users")
+        conn.execute("ALTER TABLE users_new RENAME TO users")
+        if conn.execute("PRAGMA foreign_key_check").fetchall():
+            raise RuntimeError("فحص المفاتيح الأجنبية فشل بعد ترحيل users")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.execute("PRAGMA legacy_alter_table = OFF")
+        conn.execute("PRAGMA foreign_keys = ON")
+
+
 def init_schema(conn, base_dir):
     base_dir = Path(base_dir)
     if BACKEND == "postgres":
@@ -241,6 +271,7 @@ def init_schema(conn, base_dir):
         cols = [r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
         if "phone" not in cols:
             conn.execute("ALTER TABLE users ADD COLUMN phone TEXT")
+        _sqlite_allow_official_role(conn)
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_phone ON users(phone) WHERE phone IS NOT NULL")
         scols = [r[1] for r in conn.execute("PRAGMA table_info(attendance_scans)").fetchall()]
         for col in ("device_id", "client_ts"):  # بيانات الجهاز ووقته الخام لعمليات دون اتصال

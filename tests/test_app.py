@@ -1,4 +1,4 @@
-import io, os, re, sys, tempfile, unittest, json
+import io, os, re, sys, tempfile, unittest, json, time
 
 TMP = tempfile.mkdtemp()
 os.environ["DEIR_DATA_DIR"] = TMP
@@ -319,6 +319,40 @@ class T(unittest.TestCase):
         self.assertEqual(Client().login("773000009", "Legacy#Pass1").status_code, 200)
         self.assertEqual(Client().login("legacy1", "Legacy#Pass1").status_code, 401)  # بعد تسجيل الجوال لا يعمل اسم المستخدم
         self.assertEqual(Client().login("abbot", "Abbot#Pass1").status_code, 200)  # مشرف الدير يحتفظ بدخوله
+
+    def test_70_offline_bundle_ping_and_device_fields(self):
+        import hashlib
+        self.assertEqual(Client().get("/api/ping").json["ok"], True)                      # فحص اتصال بلا دخول
+        ses = Client().get("/api/session").json
+        self.assertIn("server_time_ms", ses); self.assertEqual(ses["phone_cc"], "967")
+        self.assertEqual(Client().get("/api/offline/bundle").status_code, 401)
+        self.assertEqual(self.abbot.get("/api/offline/bundle").status_code, 403)          # للمشرفين فقط
+        b = self.sup1.get("/api/offline/bundle")
+        self.assertEqual(b.status_code, 200)
+        j = b.json
+        self.assertEqual(len(j["events"]), 6)
+        mine = [m for m in self.abbot.get("/api/members?per=200").json["items"] if m["line_id"] == self.l1]
+        self.assertEqual(sorted(m["member_no"] for m in mine), sorted(m["no"] for m in j["members"]))   # خط المشرف فقط
+        self.assertNotIn("qr_token", json.dumps(j))                                       # لا رموز خام
+        m0 = mine[0]; card = self.abbot.get(f"/api/cards?ids={m0['id']}").json["cards"][0]
+        tok = card["qr"].split(".")[2]
+        self.assertEqual([m for m in j["members"] if m["no"] == m0["member_no"]][0]["h"], hashlib.sha256(tok.encode()).hexdigest())
+        # بيانات الجهاز تُحفظ مع العملية المتأخرة، ومعرّف جهاز غير صالح يُرفض
+        r = self.sup1.post("/api/attendance/scan", {"event_id": 6, "code": card["qr"], "op_id": "op-dev-fields-0000001", "device_id": "dev-test-device-1",
+                                                      "offline_ts": int((time.time() - 600) * 1000), "client_ts": int((time.time() - 590) * 1000)})
+        self.assertEqual(r.status_code, 200, r.json)
+        con = A.connect()
+        row = con.execute("SELECT device_id, client_ts, offline, received_at, scanned_at FROM attendance_scans WHERE op_id = ?", ("op-dev-fields-0000001",)).fetchone()
+        con.close()
+        self.assertEqual(row["device_id"], "dev-test-device-1"); self.assertTrue(row["client_ts"].endswith("Z")); self.assertEqual(row["offline"], 1)
+        self.assertLess(row["scanned_at"], row["received_at"])                            # وقت المسح أقدم من وقت الاستلام في الخادم
+        r = self.sup1.post("/api/attendance/scan", {"event_id": 6, "code": card["qr"], "op_id": "op-dev-fields-0000002", "device_id": "bad id!"})
+        self.assertEqual(r.status_code, 400)
+        # وقت مستقبلي من ساعة جهاز خاطئة لا يُعتمد: يُسجَّل بوقت الخادم
+        r = self.sup1.post("/api/attendance/scan", {"event_id": 5, "code": card["qr"], "op_id": "op-dev-fields-0000003", "offline_ts": int((time.time() + 86400) * 1000)})
+        self.assertEqual(r.status_code, 200)
+        con = A.connect(); row = con.execute("SELECT offline, scanned_at, received_at FROM attendance_scans WHERE op_id = ?", ("op-dev-fields-0000003",)).fetchone(); con.close()
+        self.assertEqual(row["offline"], 0); self.assertEqual(row["scanned_at"][:16], row["received_at"][:16])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

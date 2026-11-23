@@ -242,3 +242,7 @@ def init_schema(conn, base_dir):
         if "phone" not in cols:
             conn.execute("ALTER TABLE users ADD COLUMN phone TEXT")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_phone ON users(phone) WHERE phone IS NOT NULL")
+        scols = [r[1] for r in conn.execute("PRAGMA table_info(attendance_scans)").fetchall()]
+        for col in ("device_id", "client_ts"):  # بيانات الجهاز ووقته الخام لعمليات دون اتصال
+            if col not in scols:
+                conn.execute(f"ALTER TABLE attendance_scans ADD COLUMN {col} TEXT")

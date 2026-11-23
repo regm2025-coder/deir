@@ -2,43 +2,9 @@
 (() => {
   "use strict";
   const { html, $, icon, api, toast, busy } = App;
-  const QKEY = "deir_scan_queue", EKEY = "deir_scan_event", RKEY = "deir_scan_rejected";
-  const readJ = (k) => { try { return JSON.parse(localStorage.getItem(k) || "[]"); } catch { return []; } };
-  const writeJ = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* */ } };
-  const readQ = () => readJ(QKEY), writeQ = (q) => writeJ(QKEY, q);
-  const uid = () => (App.state.user ? App.state.user.id : null);
-  // طابور هذا المستخدم فقط: لا تُنسب عمليات مشرف إلى مشرف آخر يستخدم الجوال نفسه
-  const mine = () => readQ().filter((it) => it.uid === uid());
+  const EKEY = "deir_scan_event";
   const newOp = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(16) + "-" + Math.random().toString(16).slice(2) + "-" + Math.random().toString(16).slice(2));
-  let flushing = false;
-
-  // إرسال العمليات المحفوظة عند عودة الاتصال. كل عملية بمعرّف فريد فلا تتكرر حتى لو أُعيد إرسالها،
-  // والخادم يحتفظ بأقدم وقت مسح عند تعدد الجوالات.
-  async function flushQueue(onDone) {
-    if (flushing || !App.state.user) return;
-    flushing = true;
-    try {
-      let sent = 0, dup = 0, rejected = 0;
-      for (;;) {
-        const it = mine()[0];
-        if (!it) break;
-        const drop = () => writeQ(readQ().filter((x) => x.op_id !== it.op_id));
-        try {
-          const r = await api("/attendance/scan", { method: "POST", body: { event_id: it.event_id, code: it.code, method: it.method, offline_ts: it.ts, op_id: it.op_id } });
-          r.status === "duplicate" ? dup++ : sent++;
-          drop();
-        } catch (e) {
-          if (e.network || e.status === 401 || e.status === 403 || e.status === 429) break; // نحاول لاحقاً
-          rejected++;
-          writeJ(RKEY, [...readJ(RKEY), { code: it.method === "manual" ? it.code : "بطاقة QR", ev: it.event_id, at: it.ts, msg: e.message }].slice(-30));
-          drop();
-        }
-      }
-      if (sent + dup + rejected) toast(`تمت مزامنة الحضور المحفوظ: ${sent} جديد، ${dup} مسجّل سابقاً${rejected ? "، " + rejected + " مرفوض" : ""}`, rejected ? "warn" : "ok", 6000);
-      onDone && onDone();
-    } finally { flushing = false; }
-  }
-  document.addEventListener("app:online", () => flushQueue(() => document.dispatchEvent(new Event("scan:queue"))));
+  // الطابور والمزامنة في offline.js (IndexedDB). لا يُعلَن نجاح المزامنة إلا بعد ردّ الخادم.
 
   App.route("/scan", async (view) => {
     App.setTitle("مسح الحضور");
@@ -59,7 +25,7 @@
           <form id="mf" class="row" style="flex-wrap:nowrap"><input id="mi" class="input" inputmode="search" placeholder="رقم العضوية أو الاسم" autocomplete="off" aria-label="رقم العضوية أو الاسم"><button class="btn" type="submit">تسجيل</button></form>
           <div id="sug" class="suggest" hidden></div><p class="hint" style="margin-top:.4rem">يُسجَّل اسمك كمسؤول عن العملية.</p></section></div>
         <div class="stack"><div id="result" class="result" aria-live="polite"><p class="muted center" style="padding-top:2.2rem">${icon("scan")}<br>بانتظار مسح بطاقة…</p></div>
-          <div id="qinfo" class="alert" hidden></div>
+          <section id="qinfo" class="card" hidden></section>
           <section class="card"><h3 style="margin-bottom:.5rem">آخر العمليات في هذه الجلسة</h3><ul class="recent" id="recent"><li class="muted">لا توجد عمليات بعد</li></ul></section></div></div>`.s;
 
     const sel = $("#ev"), resultEl = $("#result");
@@ -90,33 +56,36 @@
       recent.unshift({ kind, name, at: new Date().toISOString() }); recent.length = Math.min(recent.length, 12);
       $("#recent").innerHTML = recent.map((x) => `<li><span>${App.esc(x.name)}</span><span class="${x.kind === "ok" ? "pill-ok" : ""}">${{ ok: "حاضر", dup: "مكرر", err: "خطأ", q: "محفوظ" }[x.kind]} · ${App.esc(App.fmtTime(x.at))}</span></li>`).join("");
     }
-    function queueInfo() {
-      const n = mine().length, rej = readJ(RKEY), el = $("#qinfo"); if (!el) return;
-      el.hidden = !n && !rej.length;
-      el.innerHTML = (n ? `${n} عملية حضور محفوظة على هذا الجهاز بانتظار الاتصال. <button class="btn sm" id="sync">مزامنة الآن</button>` : "")
-        + (rej.length ? `<div style="margin-top:.4rem"><b>${rej.length} عملية محفوظة رُفضت عند المزامنة:</b><ul style="margin:.3rem 0">${rej.slice(-5).map((x) => `<li>${App.esc(x.code)} — ${App.esc(x.msg)}</li>`).join("")}</ul><button class="btn sm ghost" id="clr">إخفاء</button></div>` : "");
-      const b = $("#sync"); if (b) b.onclick = () => busy(b, () => flushQueue(queueInfo));
-      const c = $("#clr"); if (c) c.onclick = () => { writeJ(RKEY, []); queueInfo(); };
-    }
-    document.addEventListener("scan:queue", queueInfo);
+    const queueInfo = () => App.off.renderPanel($("#qinfo")).catch(() => {});
+    document.addEventListener("off:change", queueInfo);
 
     // ---------- التسجيل
     async function record(code, method) {
       if (busyScan) return; busyScan = true;
       const op = newOp();
       try {
-        const r = await api("/attendance/scan", { method: "POST", body: { event_id: eventId, code, method, op_id: op } });
-        if (r.status === "ok") { showResult("ok", r, "تم تسجيل الحضور"); beep("ok"); pushRecent("ok", r.member.full_name); }
-        else { showResult("dup", r, "سبق تسجيل الحضور"); beep("dup"); pushRecent("dup", r.member.full_name); }
-      } catch (e) {
-        if (e.network) {
-          // نفس البطاقة في نفس المناسبة محفوظة سابقاً على هذا الجهاز: لا نكررها
-          const q = readQ();
-          if (!q.some((x) => x.uid === uid() && x.event_id === eventId && x.code === code)) { q.push({ op_id: op, uid: uid(), event_id: eventId, code, method, ts: Date.now() }); writeQ(q); }
-          queueInfo();
-          resultEl.className = "result dup"; resultEl.innerHTML = html`<div class="big">${icon("alert")} لا يوجد اتصال</div><p>حُفظ الحضور على هذا الجهاز وسيُرسل تلقائياً عند عودة الاتصال.</p>`.s;
-          beep("dup"); pushRecent("q", method === "manual" ? "رقم " + code : "بطاقة QR");
-        } else { showResult("err", null, e.message); beep("err"); pushRecent("err", e.message); }
+        if (!App.state.offline) {
+          try {
+            const r = await api("/attendance/scan", { method: "POST", body: { event_id: eventId, code, method, op_id: op, device_id: await App.off.deviceId() } });
+            if (r.status === "ok") { showResult("ok", r, "تم تسجيل الحضور"); beep("ok"); pushRecent("ok", r.member.full_name); }
+            else { showResult("dup", r, "سبق تسجيل الحضور"); beep("dup"); pushRecent("dup", r.member.full_name); }
+            return;
+          } catch (e) {
+            if (!e.network) { showResult("err", null, e.message); beep("err"); pushRecent("err", e.message); return; }
+            App.off.markNetworkFailure(); // انقطع الاتصال: نحفظ العملية محلياً بنفس المعرّف (فلا تتكرر إن كان الطلب قد وصل)
+          }
+        }
+        const r = await App.off.enqueue({ event_id: eventId, method, code, op_id: op });
+        if (r.reject) { showResult("err", null, r.msg); beep("err"); pushRecent("err", r.msg); return; }
+        const it = r.item, nm = it.name || (method === "manual" ? "رقم " + it.member_no : "بطاقة رقم " + it.member_no);
+        resultEl.className = "result dup";
+        if (r.dup) {
+          resultEl.innerHTML = html`<div class="big">${icon("alert")} مسجّل على هذا الجهاز</div><p><b>${nm}</b> سبق مسحه لهذه المناسبة على هذا الجهاز (${{ pending: "بانتظار المزامنة", synced: "تمت مزامنته", review: "يحتاج مراجعة" }[it.status]}).</p>`.s;
+          beep("dup"); pushRecent("dup", nm); return;
+        }
+        resultEl.innerHTML = html`<div class="big">${icon("alert")} حُفظ على الجهاز — لم يُرسل بعد</div>
+          <p><b>${nm}</b>${it.region ? html` — ${it.region}` : ""}</p><p class="small">المناسبة: ${it.event_name}. سيُرسل تلقائياً عند عودة الإنترنت، ولا يُعدّ مسجّلاً في الخادم قبل تأكيده.</p>`.s;
+        beep("dup"); pushRecent("q", nm);
       } finally { busyScan = false; }
     }
 
@@ -193,11 +162,11 @@
       } catch { sug.hidden = true; }
     }, 250);
 
-    queueInfo(); flushQueue(queueInfo);
-    const qt = setInterval(() => { if (navigator.onLine && mine().length) flushQueue(queueInfo); }, 20000);
-    return () => { stop(); clearInterval(qt); document.removeEventListener("scan:queue", queueInfo); };
+    queueInfo();
+    if (!App.state.offline) App.off.sync({ quiet: false });
+    return () => { stop(); document.removeEventListener("off:change", queueInfo); };
   });
 
   // مزامنة عند فتح التطبيق
-  App.flushScanQueue = () => flushQueue();
+  App.flushScanQueue = () => App.off.sync();
 })();

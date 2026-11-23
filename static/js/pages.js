@@ -8,10 +8,10 @@
   // ============ الدخول والإعداد الأول
   App.pages.auth = () => {
     const st = App.state;
-    const setup = st.setup && st.setup.needed;
+    const setup = st.setup && st.setup.needed && !st.offlineLogin;
     $("#app").innerHTML = html`<div class="auth"><div class="auth-card">
       <img class="logo" src="${App.logoUrl()}" alt="">
-      <h1>${st.name}</h1><p class="sub">${setup ? "الإعداد الأول: أنشئ حساب مشرف الدير" : "تسجيل الدخول إلى نظام الدير"}</p>
+      <h1>${st.name}</h1><p class="sub">${setup ? "الإعداد الأول: أنشئ حساب مشرف الدير" : st.offlineLogin ? "وضع عدم الاتصال — سجّل الدخول بحسابك المحفوظ على هذا الجهاز" : "تسجيل الدخول إلى نظام الدير"}</p>
       <form id="f" class="stack" autocomplete="on" novalidate>
         ${setup ? html`<div class="field"><label for="fn">الاسم الكامل</label><input id="fn" class="input" name="full_name" required autocomplete="name"></div>` : ""}
         <div class="field"><label for="un">${setup ? "اسم المستخدم" : "رقم الجوال"}</label><input id="un" class="input" dir="ltr" name="username" required autocomplete="${setup ? "username" : "tel"}" ${setup ? "" : html`inputmode="tel" placeholder="777123456"`} autocapitalize="none" spellcheck="false">${setup ? "" : html`<span class="hint">مشرف الدير الرئيسي يمكنه إدخال اسم المستخدم بدلاً من الرقم</span>`}</div>
@@ -32,8 +32,14 @@
             if (fieldVal(fd, "password") !== fieldVal(fd, "password2")) return fail("كلمتا المرور غير متطابقتين");
             await api("/setup", { method: "POST", body: { username: fieldVal(fd, "username"), full_name: fieldVal(fd, "full_name"), password: fd.get("password"), setup_code: fieldVal(fd, "setup_code") } });
           }
+          if (st.offlineLogin) {
+            const o = await App.off.login(fieldVal(fd, "username"), fd.get("password"));
+            if (!o.ok) return fail(o.msg);
+            st.offlineLogin = false; location.hash = "#/scan"; App.route_(); return;
+          }
           const r = await api("/login", { method: "POST", body: { phone: fieldVal(fd, "username"), password: fd.get("password") } });
           App.state.csrf = r.csrf; await App.refreshSession(); App.state.setup = { needed: false };
+          App.off && App.off.afterLogin(r.user, fd.get("password"));
           location.hash = "#/dashboard"; App.route_();
         } catch (err) { fail(err.message); }
       });
@@ -56,6 +62,7 @@
         if (fd.get("n1") !== fd.get("n2")) { msg.textContent = "كلمتا المرور غير متطابقتين"; msg.hidden = false; return; }
         try {
           await api("/password", { method: "POST", body: { old_password: fd.get("old"), new_password: fd.get("n1") } });
+          App.off && App.off.updatePassword(fd.get("n1"));
           App.state.user.must_change_password = false; toast("تم تغيير كلمة المرور"); location.hash = "#/dashboard"; App.route_();
         } catch (err) { msg.textContent = err.message; msg.hidden = false; }
       });
@@ -211,6 +218,7 @@
     submit($("#wf"), async (fd) => {
       if (fd.get("n1") !== fd.get("n2")) return toast("كلمتا المرور غير متطابقتين", "err");
       await api("/password", { method: "POST", body: { old_password: fd.get("old"), new_password: fd.get("n1") } });
+          App.off && App.off.updatePassword(fd.get("n1"));
       $("#wf").reset(); toast("تم تغيير كلمة المرور");
     });
   });

@@ -115,6 +115,8 @@ CREATE TABLE IF NOT EXISTS attendance_scans (
   result          TEXT NOT NULL CHECK (result IN ('recorded', 'duplicate', 'superseded'))
 );
 CREATE INDEX IF NOT EXISTS idx_scans_em ON attendance_scans(event_id, member_id);
+ALTER TABLE attendance_scans ADD COLUMN IF NOT EXISTS device_id TEXT;
+ALTER TABLE attendance_scans ADD COLUMN IF NOT EXISTS client_ts TEXT;
 
 -- صور الأعضاء والمشرفين والشعار: داخل القاعدة نفسها (مصغّرة JPEG)، فتُنسخ احتياطياً مع بقية البيانات
 -- ولا تحتاج تخزيناً خارجياً. كل الوصول إليها عبر الخادم بعد فحص الصلاحية.

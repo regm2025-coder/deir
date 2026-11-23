@@ -244,7 +244,7 @@
 
   App.logout = async () => {
     try { const r = await App.api("/logout", { method: "POST" }); App.state.csrf = r.csrf; } catch { /* تجاهل */ }
-    App.state.user = null; $("#app").innerHTML = ""; location.hash = ""; route();
+    App.state.user = null; App.off && App.off.afterLogout(); $("#app").innerHTML = ""; location.hash = ""; route();
   };
 
   async function route() {
@@ -254,6 +254,8 @@
     if (App.state.user.must_change_password) return App.pages.forcePassword();
     mountShell();
     const { path, q } = App.parseHash();
+    $(".app").classList.toggle("offline-mode", !!App.state.offline);
+    if (App.state.offline && path !== "/scan") { location.hash = "#/scan"; return; } // دون إنترنت: المسح فقط
     const r = routes[path];
     if (!r || (r.roles && !r.roles.includes(App.state.user.role))) { location.hash = "#/dashboard"; return; }
     $$("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === path));

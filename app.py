@@ -612,7 +612,15 @@ def api_session():
         "user": user_public(u) if u else None,
         "monastery_name": setting("monastery_name", "الدير"),
         "logo_v": setting("logo", "default"),
+        "server_time_ms": int(time.time() * 1000),
+        "phone_cc": PHONE_CC,
     })
+
+
+@app.get("/api/ping")
+def api_ping():
+    """فحص اتصال خفيف للواجهة (لا يتطلب دخولاً ولا يكشف بيانات)."""
+    return jsonify({"ok": True, "server_time_ms": int(time.time() * 1000)})
 
 
 @app.post("/api/setup")
@@ -1185,6 +1193,28 @@ def event_dict(r):
     return {"id": r["id"], "name": r["name"], "event_date": r["event_date"], "is_open": bool(r["is_open"]), "notes": r["notes"]}
 
 
+@app.get("/api/offline/bundle")
+@login_required
+def api_offline_bundle():
+    """حزمة العمل دون اتصال لمشرف الخط: المناسبات + أعضاء خطه فقط (بصمة SHA-256 لرمز QR لا الرمز نفسه)."""
+    u = current_user()
+    if u["role"] != "line_supervisor":
+        raise ApiError("وضع عدم الاتصال متاح لمشرفي الخطوط فقط", 403)
+    ln = user_line(u)
+    rows = []
+    if ln:
+        rows = db().execute("SELECT member_no, qr_token, full_name, region, active FROM members WHERE line_id = ? ORDER BY member_no",
+                            (ln["id"],)).fetchall()
+    evs = db().execute("SELECT * FROM events ORDER BY id").fetchall()
+    return jsonify({
+        "server_time_ms": int(time.time() * 1000),
+        "user": user_public(u),
+        "events": [event_dict(e) for e in evs],
+        "members": [{"no": r["member_no"], "name": r["full_name"], "region": r["region"], "active": bool(r["active"]),
+                     "h": hashlib.sha256(r["qr_token"].encode()).hexdigest()} for r in rows],
+    })
+
+
 @app.get("/api/events")
 @login_required
 def api_events():
@@ -1223,6 +1253,7 @@ def api_event_update(eid):
 _manual_hits = {}
 QR_RE = re.compile(r"^DEIR1\.(\d{1,12})\.([A-Za-z0-9_\-]{8,40})$")
 OP_RE = re.compile(r"^[0-9A-Za-z\-]{16,64}$")
+DEV_RE = re.compile(r"^[0-9A-Za-z\-_]{8,64}$")
 
 
 def _person(member):
@@ -1264,6 +1295,9 @@ def api_scan():
     op_id = data.get("op_id")
     if op_id is not None and not (isinstance(op_id, str) and OP_RE.match(op_id)):
         raise ApiError("معرّف العملية غير صالح")
+    device_id = data.get("device_id")
+    if device_id is not None and not (isinstance(device_id, str) and DEV_RE.match(device_id)):
+        raise ApiError("معرّف الجهاز غير صالح")
     d = db()
 
     def fail(msg, status=400, **extra):
@@ -1302,6 +1336,13 @@ def api_scan():
         fail("هذا العضو معطّل ولا يمكن تسجيل حضوره", 409, code="inactive")
 
     scanned_at, offline = now_iso(), 0
+    client_ts = None
+    try:  # وقت ساعة الجهاز الخام: يُحفظ للتدقيق فقط ولا يُعتمد وحده كوقت للحضور
+        cts = float(data.get("client_ts"))
+        if abs(cts / 1000.0 - time.time()) < 400 * 86400:
+            client_ts = dt.datetime.fromtimestamp(cts / 1000.0, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
     ots = data.get("offline_ts")
     if ots:
         try:
@@ -1339,11 +1380,13 @@ def api_scan():
             else:
                 att_id = existing["id"]
             t.execute(
-                "INSERT INTO attendance_scans(op_id, event_id, member_id, scanned_at, received_at, scanned_by, scanned_by_name, method, offline, result) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (op_id, eid, member["id"], scanned_at, received, u["id"], u["full_name"], method, offline, result))
+                "INSERT INTO attendance_scans(op_id, event_id, member_id, scanned_at, received_at, scanned_by, scanned_by_name, method, offline, result, device_id, client_ts) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (op_id, eid, member["id"], scanned_at, received, u["id"], u["full_name"], method, offline, result, device_id, client_ts))
             det = {"event_id": eid, "event": ev["name"], "member_no": member["member_no"], "member": member["full_name"],
                    "method": method, "offline": offline, "scanned_at": scanned_at, "result": result}
+            if offline:
+                det.update({"device": device_id, "client_ts": client_ts, "received_at": received})
             if method == "manual":
                 audit("attendance.manual" if result != "duplicate" else "attendance.manual_duplicate", "attendance", att_id, det)
             elif result != "duplicate":

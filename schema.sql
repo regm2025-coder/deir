@@ -195,7 +195,7 @@ CREATE TABLE IF NOT EXISTS official_positions (
 -- وجود الصف = الصلاحية مفتوحة. المنح لا يملكه إلا مشرف الدير (يفرضه المشغّل أدناه حتى لو أخطأ كود التطبيق)
 CREATE TABLE IF NOT EXISTS official_permissions (
   official_id INTEGER NOT NULL REFERENCES officials(id),
-  section     TEXT NOT NULL CHECK (section IN ('members','lines','squares','feeding','events','attendance','reports','minutes','decisions','tasks','services','supervisors','org')),
+  section     TEXT NOT NULL,
   action      TEXT NOT NULL CHECK (action IN ('view','add','edit','delete','print','approve')),
   granted_by  INTEGER NOT NULL REFERENCES users(id),
   granted_at  TEXT NOT NULL,
@@ -216,3 +216,31 @@ CREATE TRIGGER IF NOT EXISTS trg_official_account_role_upd
 BEFORE UPDATE OF user_id ON officials
 WHEN NEW.user_id IS NOT NULL AND (SELECT role FROM users WHERE id = NEW.user_id) IS NOT 'official'
 BEGIN SELECT RAISE(ABORT, 'حساب المسؤول يجب أن يكون من نوع مسؤول'); END;
+
+-- تنبيهات واتساب: إعلانات المناسبات وحالة إبلاغ كل مستفيد (الإرسال يدوي عبر WhatsApp Business؛ لا API ولا إرسال تلقائي)
+CREATE TABLE IF NOT EXISTS wa_announcements (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  title      TEXT NOT NULL,
+  event_id   INTEGER REFERENCES events(id),
+  event_date TEXT NOT NULL DEFAULT '',
+  event_time TEXT NOT NULL DEFAULT '',
+  location   TEXT NOT NULL DEFAULT '',
+  message    TEXT NOT NULL,
+  group_size INTEGER NOT NULL DEFAULT 40 CHECK (group_size BETWEEN 5 AND 256),
+  created_at TEXT NOT NULL,
+  created_by INTEGER REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS wa_deliveries (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  announcement_id INTEGER NOT NULL REFERENCES wa_announcements(id),
+  member_id       INTEGER NOT NULL REFERENCES members(id),
+  line_id         INTEGER NOT NULL REFERENCES lines(id),
+  group_label     TEXT NOT NULL,
+  phone           TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','opened','sent','failed','skipped')),
+  opened_at       TEXT,
+  updated_at      TEXT,
+  updated_by      INTEGER REFERENCES users(id),
+  UNIQUE (announcement_id, member_id)
+);
+CREATE INDEX IF NOT EXISTS idx_wa_del_ann ON wa_deliveries(announcement_id);

@@ -66,6 +66,7 @@ try:
         o.goto(BASE + "/#/members"); o.wait_for_selector(".page-head")
         check("add button hidden (view only)", o.locator("#add").is_hidden())
         o.evaluate("location.hash = '#/permissions'"); time.sleep(1.2)
+        if "#/dashboard" not in o.url: o.evaluate("location.hash = '#/permissions'")
         check("official cannot open permissions page", poll(lambda: "#/dashboard" in o.url), o.url)
         # فتح الإضافة ثم إغلاق الكل
         a.click('button.tgl[data-sec="members"][data-act="add"]')

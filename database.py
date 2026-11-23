@@ -13,7 +13,7 @@ URL = os.environ.get("DATABASE_URL", "").strip()
 BACKEND = "postgres" if URL else "sqlite"
 
 # الجداول التي لها عمود id يُعاد بعد INSERT ليعمل cursor.lastrowid كما في SQLite
-_ID_TABLES = {"users", "lines", "members", "events", "attendance", "audit_log", "login_attempts", "attendance_scans", "officials", "org_positions"}
+_ID_TABLES = {"users", "lines", "members", "events", "attendance", "audit_log", "login_attempts", "attendance_scans", "officials", "org_positions", "wa_announcements", "wa_deliveries"}
 _INSERT_RE = re.compile(r"^\s*INSERT\s+INTO\s+([a-z_]+)", re.I)
 
 # أسماء القيود في PostgreSQL ← المفاتيح التي يبحث عنها app.py في رسالة الخطأ (كما في SQLite)
@@ -259,6 +259,43 @@ def _sqlite_allow_official_role(conn):
         conn.execute("PRAGMA foreign_keys = ON")
 
 
+def _sqlite_whatsapp(conn):
+    """أعمدة موافقة واتساب للأعضاء + محفّزات المنع، + رفع قيد أقسام الصلاحيات القديم دون فقد بيانات."""
+    mcols = [r[1] for r in conn.execute("PRAGMA table_info(members)").fetchall()]
+    for col, ddl in (("phone", "TEXT"), ("wa_consent", "INTEGER NOT NULL DEFAULT 0"), ("wa_consent_at", "TEXT"),
+                     ("wa_consent_by", "INTEGER REFERENCES users(id)")):
+        if col not in mcols:
+            conn.execute(f"ALTER TABLE members ADD COLUMN {col} {ddl}")
+    ok = "NOT EXISTS (SELECT 1 FROM members WHERE id = NEW.member_id AND wa_consent = 1 AND phone IS NOT NULL)"
+    conn.execute(f"CREATE TRIGGER IF NOT EXISTS trg_wa_consent_ins BEFORE INSERT ON wa_deliveries WHEN {ok} "
+                 "BEGIN SELECT RAISE(ABORT, 'لا موافقة على استقبال التنبيهات'); END")
+    conn.execute(f"CREATE TRIGGER IF NOT EXISTS trg_wa_consent_upd BEFORE UPDATE OF status ON wa_deliveries "
+                 f"WHEN NEW.status IN ('opened','sent') AND NEW.status IS NOT OLD.status AND {ok} "
+                 "BEGIN SELECT RAISE(ABORT, 'لا موافقة على استقبال التنبيهات'); END")
+    conn.execute("CREATE TRIGGER IF NOT EXISTS trg_wa_sent_after_open BEFORE UPDATE OF status ON wa_deliveries "
+                 "WHEN NEW.status = 'sent' AND OLD.status NOT IN ('opened','sent') "
+                 "BEGIN SELECT RAISE(ABORT, 'لا يُسجَّل الإرسال قبل فتح واتساب وتأكيده'); END")
+    sql = (conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='official_permissions'").fetchone() or [""])[0] or ""
+    rebuilt = False
+    if "CHECK (section IN" in sql:
+        rebuilt = True
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("ALTER TABLE official_permissions RENAME TO official_permissions_old")
+            new = re.sub(r"CHECK \(section IN \([^)]*\)\)", "", sql.replace("official_permissions", "official_permissions", 1))
+            conn.execute(new)
+            conn.execute("INSERT INTO official_permissions SELECT * FROM official_permissions_old")
+            conn.execute("DROP TABLE official_permissions_old")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
+    return rebuilt
+
+
 def init_schema(conn, base_dir):
     base_dir = Path(base_dir)
     if BACKEND == "postgres":
@@ -273,6 +310,8 @@ def init_schema(conn, base_dir):
             conn.execute("ALTER TABLE users ADD COLUMN phone TEXT")
         _sqlite_allow_official_role(conn)
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_phone ON users(phone) WHERE phone IS NOT NULL")
+        if _sqlite_whatsapp(conn):  # أُعيد بناء جدول فقد محفّزاته مع الحذف ⇒ نعيد إنشاءها (idempotent)
+            conn.executescript((base_dir / "schema.sql").read_text(encoding="utf-8"))
         scols = [r[1] for r in conn.execute("PRAGMA table_info(attendance_scans)").fetchall()]
         for col in ("device_id", "client_ts"):  # بيانات الجهاز ووقته الخام لعمليات دون اتصال
             if col not in scols:

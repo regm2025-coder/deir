@@ -1691,6 +1691,303 @@ def audit_export(kind, ident, fmt):
         audit("export", kind, ident, {"format": fmt})
 
 
+# ------------------------------------------------------------------ تنبيهات واتساب (يدوية عبر WhatsApp Business — لا API ولا إرسال تلقائي)
+WA_STATUS_LABEL = {"pending": "لم يُبلَّغ بعد", "opened": "فُتح واتساب (بانتظار التأكيد)", "sent": "أُكِّد الإرسال",
+                   "failed": "تعذّر الإرسال", "skipped": "أُلغي (سُحبت الموافقة)"}
+
+
+def wa_need(action):
+    """مشرف الخط: يطّلع ويتابع أعضاء خطه فقط. المسؤول: بالصلاحية. الإنشاء للمشرف العام/المسؤول المأذون فقط."""
+    u = current_user()
+    if u["role"] == "line_supervisor" and action in ("view", "edit"):
+        return u
+    need("whatsapp", action)
+    return u
+
+
+def wa_number(phone):
+    return re.sub(r"\D", "", phone or "")
+
+
+def wa_text(msg, full_name):
+    first = (full_name or "").split(" ")[0]
+    return (msg or "").replace("{الاسم}", first)
+
+
+def wa_url(phone, text):
+    from urllib.parse import quote
+    return f"https://wa.me/{wa_number(phone)}?text={quote(text, safe='')}"
+
+
+def wa_compose(title, date, time_, location):
+    lines = ["السلام عليكم ورحمة الله وبركاته", "{الاسم}، نخبركم بـ «" + title + "»"]
+    if date:
+        lines.append("📅 التاريخ: " + date)
+    if time_:
+        lines.append("🕐 الوقت: " + time_)
+    if location:
+        lines.append("📍 الموقع: " + location)
+    lines.append("نسأل الله لكم التوفيق. (للتوقف عن استقبال التنبيهات أخبروا مشرف خطكم)")
+    return "\n".join(lines)
+
+
+def eligible_members(d, line_id=None):
+    sql = ("SELECT m.id, m.line_id, m.phone, l.name AS line_name FROM members m JOIN lines l ON l.id = m.line_id "
+           "WHERE m.active = 1 AND m.wa_consent = 1 AND m.phone IS NOT NULL")
+    ps = []
+    if line_id:
+        sql += " AND m.line_id = ?"
+        ps.append(line_id)
+    return d.execute(sql + " ORDER BY l.name, m.member_no", ps).fetchall()
+
+
+def assign_groups(d, ann_id, size):
+    """تقسيم المستفيدين إلى مجموعات: لكل خط مجموعة، وتُقسَّم الكبيرة إلى دفعات بحجم أقصاه size."""
+    rows = d.execute("SELECT x.id, x.line_id, l.name AS line_name FROM wa_deliveries x JOIN members m ON m.id = x.member_id "
+                     "JOIN lines l ON l.id = x.line_id WHERE x.announcement_id = ? ORDER BY l.name, m.member_no", (ann_id,)).fetchall()
+    per = {}
+    for r in rows:
+        per.setdefault(r["line_id"], []).append(r)
+    for lid, lst in per.items():
+        chunks = (len(lst) + size - 1) // size
+        for i, r in enumerate(lst):
+            label = r["line_name"] if chunks == 1 else f"{r['line_name']} — دفعة {i // size + 1}"
+            d.execute("UPDATE wa_deliveries SET group_label = ? WHERE id = ?", (label, r["id"]))
+
+
+def wa_counts(d, ann_id, line_id=None):
+    sql = "SELECT status, COUNT(*) AS n FROM wa_deliveries WHERE announcement_id = ?"
+    ps = [ann_id]
+    if line_id:
+        sql += " AND line_id = ?"
+        ps.append(line_id)
+    c = {k: 0 for k in WA_STATUS_LABEL}
+    for r in d.execute(sql + " GROUP BY status", ps):
+        c[r["status"]] = r["n"]
+    c["total"] = sum(c.values())
+    return c
+
+
+def wa_scope_line(u):
+    if full_scope(u):
+        return None
+    ln = user_line(u)
+    if not ln:
+        raise ApiError("حسابك غير مرتبط بخط", 403)
+    return ln["id"]
+
+
+@app.get("/api/wa/announcements")
+@login_required
+def api_wa_list():
+    u = wa_need("view")
+    d = db()
+    lid = wa_scope_line(u)
+    out = []
+    for a in d.execute("SELECT a.*, u.full_name AS by_name FROM wa_announcements a LEFT JOIN users u ON u.id = a.created_by ORDER BY a.id DESC LIMIT 200"):
+        out.append({"id": a["id"], "title": a["title"], "event_date": a["event_date"], "event_time": a["event_time"], "location": a["location"],
+                    "created_at": a["created_at"], "by": a["by_name"], "counts": wa_counts(d, a["id"], lid)})
+    return jsonify({"items": out, "can_create": can("whatsapp", "add", u)})
+
+
+@app.get("/api/wa/announcements/<int:aid>")
+@login_required
+def api_wa_get(aid):
+    u = wa_need("view")
+    d = db()
+    a = d.execute("SELECT * FROM wa_announcements WHERE id = ?", (aid,)).fetchone()
+    if not a:
+        raise ApiError("الإعلان غير موجود", 404)
+    lid = wa_scope_line(u)
+    sql = ("SELECT x.id, x.group_label, x.status, x.phone, x.opened_at, x.updated_at, m.full_name, m.member_no, m.wa_consent, l.name AS line_name, "
+           "uu.full_name AS by_name FROM wa_deliveries x JOIN members m ON m.id = x.member_id JOIN lines l ON l.id = x.line_id "
+           "LEFT JOIN users uu ON uu.id = x.updated_by WHERE x.announcement_id = ?")
+    ps = [aid]
+    if lid:
+        sql += " AND x.line_id = ?"
+        ps.append(lid)
+    items = []
+    for r in d.execute(sql + " ORDER BY l.name, m.member_no", ps):
+        ok = r["wa_consent"] == 1 and r["status"] != "skipped"
+        items.append({"id": r["id"], "group": r["group_label"], "status": r["status"], "status_label": WA_STATUS_LABEL[r["status"]],
+                      "full_name": r["full_name"], "member_no": r["member_no"], "line": r["line_name"], "phone": r["phone"],
+                      "consent": bool(r["wa_consent"]), "updated_at": r["updated_at"], "by": r["by_name"],
+                      "url": wa_url(r["phone"], wa_text(a["message"], r["full_name"])) if ok else None})
+    # من لا يُرسل إليهم لعدم الموافقة/الرقم (أسماء فقط)
+    msql = "SELECT m.member_no, m.full_name, m.phone, m.wa_consent, l.name AS line_name FROM members m JOIN lines l ON l.id = m.line_id WHERE m.active = 1 AND (m.wa_consent = 0 OR m.phone IS NULL)"
+    mps = []
+    if lid:
+        msql += " AND m.line_id = ?"
+        mps.append(lid)
+    excl = [{"member_no": r["member_no"], "full_name": r["full_name"], "line": r["line_name"],
+             "reason": "لا رقم جوال" if not r["phone"] else "لم يوافق على التنبيهات"} for r in d.execute(msql + " ORDER BY l.name, m.member_no", mps)]
+    return jsonify({"announcement": {k: a[k] for k in ("id", "title", "event_date", "event_time", "location", "message", "group_size", "created_at")},
+                    "counts": wa_counts(d, aid, lid), "items": items, "excluded": excl, "status_labels": WA_STATUS_LABEL,
+                    "can_sync": can("whatsapp", "add", u)})
+
+
+@app.post("/api/wa/announcements")
+@login_required
+def api_wa_create():
+    u = wa_need("add")
+    data = body()
+    title = clean(data.get("title"), 120, "اسم المناسبة")
+    date = str(data.get("event_date") or "").strip()
+    time_ = str(data.get("event_time") or "").strip()
+    if date and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        raise ApiError("صيغة التاريخ غير صحيحة")
+    if time_ and not re.fullmatch(r"\d{2}:\d{2}", time_):
+        raise ApiError("صيغة الوقت غير صحيحة")
+    location = clean(data.get("location") or "", 200, "الموقع", required=False)
+    message = str(data.get("message") or "").strip()[:2000] or wa_compose(title, date, time_, location)
+    size = to_int(data.get("group_size", 40), "حجم المجموعة", 5, 256)
+    ev = data.get("event_id")
+    ev = to_int(ev, "المناسبة", 1, 6) if ev not in (None, "") else None
+    with tx() as t:
+        aid = t.execute("INSERT INTO wa_announcements(title, event_id, event_date, event_time, location, message, group_size, created_at, created_by) "
+                        "VALUES (?,?,?,?,?,?,?,?,?)", (title, ev, date, time_, location, message, size, now_iso(), u["id"])).lastrowid
+        n = 0
+        for m in eligible_members(t):
+            t.execute("INSERT INTO wa_deliveries(announcement_id, member_id, line_id, group_label, phone, status) VALUES (?,?,?,?,?, 'pending')",
+                      (aid, m["id"], m["line_id"], m["line_name"], m["phone"]))
+            n += 1
+        assign_groups(t, aid, size)
+        audit("wa.announcement.create", "wa_announcement", aid, {"title": title, "recipients": n})
+    return jsonify({"ok": True, "id": aid, "recipients": n}), 201
+
+
+@app.post("/api/wa/announcements/<int:aid>/sync")
+@login_required
+def api_wa_sync(aid):
+    """يضيف من وافق بعد إنشاء الإعلان. لا يمسّ حالات من سبق إبلاغهم."""
+    wa_need("add")
+    d = db()
+    a = d.execute("SELECT * FROM wa_announcements WHERE id = ?", (aid,)).fetchone()
+    if not a:
+        raise ApiError("الإعلان غير موجود", 404)
+    with tx() as t:
+        have = {r["member_id"] for r in t.execute("SELECT member_id FROM wa_deliveries WHERE announcement_id = ?", (aid,))}
+        added = 0
+        for m in eligible_members(t):
+            if m["id"] in have:
+                continue
+            t.execute("INSERT INTO wa_deliveries(announcement_id, member_id, line_id, group_label, phone, status) VALUES (?,?,?,?,?, 'pending')",
+                      (aid, m["id"], m["line_id"], m["line_name"], m["phone"]))
+            added += 1
+        # من أعاد الموافقة بعد إلغاء ⇒ يعود «لم يُبلَّغ»
+        t.execute("UPDATE wa_deliveries SET status = 'pending', updated_at = ? WHERE announcement_id = ? AND status = 'skipped' AND member_id IN "
+                  "(SELECT id FROM members WHERE wa_consent = 1 AND phone IS NOT NULL AND active = 1)", (now_iso(), aid))
+        assign_groups(t, aid, a["group_size"])
+        audit("wa.announcement.sync", "wa_announcement", aid, {"added": added})
+    return jsonify({"ok": True, "added": added})
+
+
+def _delivery(did):
+    d = db()
+    r = d.execute("SELECT x.*, m.full_name, m.wa_consent, m.phone AS m_phone, m.active AS m_active, a.message FROM wa_deliveries x "
+                  "JOIN members m ON m.id = x.member_id JOIN wa_announcements a ON a.id = x.announcement_id WHERE x.id = ?", (did,)).fetchone()
+    if not r:
+        raise ApiError("السجل غير موجود", 404)
+    u = current_user()
+    lid = wa_scope_line(u)
+    if lid and r["line_id"] != lid:
+        raise ApiError("ليس لديك صلاحية على هذا المستفيد", 403)
+    return r
+
+
+@app.post("/api/wa/deliveries/<int:did>/open")
+@login_required
+def api_wa_open(did):
+    """يجهّز رابط واتساب. لا يعني أن الرسالة أُرسلت — التأكيد يدوي لاحقاً."""
+    wa_need("edit")
+    r = _delivery(did)
+    if not r["wa_consent"] or not r["m_phone"] or not r["m_active"]:
+        raise ApiError("هذا العضو لم يوافق على استقبال التنبيهات (أو لا رقم له). لا يمكن الإرسال إليه", 409)
+    with tx() as t:
+        if r["status"] in ("pending", "failed", "skipped", "opened"):
+            t.execute("UPDATE wa_deliveries SET status = 'opened', phone = ?, opened_at = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+                      (r["m_phone"], now_iso(), now_iso(), current_user()["id"], did))
+        audit("wa.open", "wa_delivery", did, {"member": r["full_name"]})
+    return jsonify({"ok": True, "url": wa_url(r["m_phone"], wa_text(r["message"], r["full_name"])),
+                    "status": "sent" if r["status"] == "sent" else "opened"})
+
+
+@app.post("/api/wa/deliveries/<int:did>/status")
+@login_required
+def api_wa_status(did):
+    wa_need("edit")
+    st = body().get("status")
+    if st not in ("sent", "failed", "pending"):
+        raise ApiError("حالة غير صالحة")
+    r = _delivery(did)
+    if st == "sent" and r["status"] not in ("opened", "sent"):
+        raise ApiError("افتح واتساب أولاً ثم أكّد الإرسال بعد أن ترسل الرسالة فعلاً", 409)
+    if st == "sent" and not r["wa_consent"]:
+        raise ApiError("هذا العضو لم يوافق على استقبال التنبيهات", 409)
+    if st != "sent" and r["status"] == "sent":
+        raise ApiError("أُكِّد إرسالها سابقاً ولا يمكن التراجع", 409)
+    if r["status"] == "skipped":
+        raise ApiError("أُلغي هذا السجل لسحب الموافقة", 409)
+    with tx() as t:
+        t.execute("UPDATE wa_deliveries SET status = ?, updated_at = ?, updated_by = ? WHERE id = ?", (st, now_iso(), current_user()["id"], did))
+        audit("wa.status", "wa_delivery", did, {"member": r["full_name"], "from": r["status"], "to": st})
+    return jsonify({"ok": True, "status": st, "status_label": WA_STATUS_LABEL[st]})
+
+
+@app.get("/api/wa/members")
+@login_required
+def api_wa_members():
+    u = wa_need("view")
+    q = (request.args.get("q") or "").strip()
+    cons = request.args.get("consent", "")
+    sql = ("SELECT m.id, m.member_no, m.full_name, m.phone, m.wa_consent, m.wa_consent_at, l.name AS line_name, l.id AS line_id "
+           "FROM members m JOIN lines l ON l.id = m.line_id WHERE m.active = 1")
+    ps = []
+    sc, sp = scope_sql(u)
+    sql += " AND " + sc
+    ps += sp
+    if request.args.get("line_id"):
+        sql += " AND m.line_id = ?"
+        ps.append(to_int(request.args.get("line_id"), "الخط"))
+    if cons in ("0", "1"):
+        sql += " AND m.wa_consent = ?"
+        ps.append(int(cons))
+    if q:
+        sql += " AND (m.name_norm LIKE ? OR CAST(m.member_no AS TEXT) = ?)"
+        ps += ["%" + norm_name(q) + "%", q]
+    rows = db().execute(sql + " ORDER BY l.name, m.member_no LIMIT 400", ps).fetchall()
+    return jsonify({"items": [{"id": r["id"], "member_no": r["member_no"], "full_name": r["full_name"], "phone": r["phone"],
+                               "consent": bool(r["wa_consent"]), "consent_at": r["wa_consent_at"], "line_name": r["line_name"]} for r in rows],
+                    "can_edit": u["role"] == "line_supervisor" or can("whatsapp", "edit", u)})
+
+
+@app.put("/api/wa/members/<int:mid>")
+@login_required
+def api_wa_member_set(mid):
+    """تسجيل رقم الجوال وموافقة العضو على التنبيهات (لا تُفعَّل إلا بإقرار صريح). سحب الموافقة يلغي كل التنبيهات المعلّقة له."""
+    u = wa_need("edit")
+    data = body()
+    m = get_member(mid)
+    phone = m["phone"]
+    if "phone" in data:
+        phone = phone_check(data["phone"]) if str(data["phone"] or "").strip() else None
+    consent = bool(m["wa_consent"])
+    if "consent" in data:
+        consent = bool(data["consent"])
+    if consent and not phone:
+        raise ApiError("سجّل رقم الجوال أولاً قبل تسجيل الموافقة")
+    changed_consent = consent != bool(m["wa_consent"])
+    with tx() as t:
+        t.execute("UPDATE members SET phone = ?, wa_consent = ?, wa_consent_at = ?, wa_consent_by = ? WHERE id = ?",
+                  (phone, 1 if consent else 0, now_iso() if changed_consent and consent else (m["wa_consent_at"] if consent else None),
+                   u["id"] if changed_consent and consent else (m["wa_consent_by"] if consent else None), mid))
+        if not consent:
+            t.execute("UPDATE wa_deliveries SET status = 'skipped', updated_at = ?, updated_by = ? WHERE member_id = ? AND status IN ('pending','opened','failed')",
+                      (now_iso(), u["id"], mid))
+        audit("wa.consent" if changed_consent else "wa.phone", "member", mid, {"member": m["full_name"], "consent": consent, "has_phone": bool(phone)})
+    return jsonify({"ok": True, "consent": consent, "phone": phone})
+
+
 # ------------------------------------------------------------------ الهيكل الإداري والصلاحيات المرنة
 _ALL = ["view", "add", "edit", "delete", "print", "approve"]
 SECTIONS = [  # (الرمز، الاسم، الإجراءات المتاحة في هذا القسم)
@@ -1707,6 +2004,7 @@ SECTIONS = [  # (الرمز، الاسم، الإجراءات المتاحة ف�
     ("services", "الخدمات والتجهيزات", _ALL),
     ("supervisors", "مشرفو الخطوط", ["view", "add", "edit"]),
     ("org", "الهيكل الإداري", ["view", "add", "edit", "delete"]),
+    ("whatsapp", "تنبيهات واتساب", ["view", "add", "edit"]),
 ]
 SECTION_LABEL = {c: l for c, l, _ in SECTIONS}
 SECTION_ACTIONS = {c: a for c, _, a in SECTIONS}
@@ -1813,17 +2111,20 @@ def org_public(u):
 # خريطة النقاط: من يصل إليها من المسؤولين وبأي صلاحية (أي واحدة من البدائل تكفي). أي نقطة غير مذكورة محجوبة عن المسؤولين.
 # (api_lines متاحة لشاشات الأعضاء والمسح والتقارير لأنها تحتاج قائمة الخطوط)
 PERM_MAP = {
-    "api_lines": [("lines", "view"), ("members", "view"), ("attendance", "add"), ("reports", "view")], "api_line_create": [("lines", "add")], "api_line_update": [("lines", "edit")],
+    "api_lines": [("lines", "view"), ("members", "view"), ("attendance", "add"), ("reports", "view"), ("whatsapp", "view")], "api_line_create": [("lines", "add")], "api_line_update": [("lines", "edit")],
     "api_supervisors": [("supervisors", "view")], "api_supervisor_create": [("supervisors", "add")],
     "api_supervisor_update": [("supervisors", "edit")], "api_supervisor_photo": [("supervisors", "edit")],
     "api_members": [("members", "view")], "api_regions": [("members", "view")], "api_member": [("members", "view")],
     "api_member_create": [("members", "add")], "api_member_update": [("members", "edit")], "api_member_active": [("members", "edit")],
     "api_member_attendance": [("members", "view")], "api_member_photo": [("members", "view")], "api_cards": [("members", "print")],
-    "api_events": [("events", "view"), ("attendance", "view"), ("attendance", "add")], "api_event_update": [("events", "edit")],
+    "api_events": [("events", "view"), ("attendance", "view"), ("attendance", "add"), ("whatsapp", "add")], "api_event_update": [("events", "edit")],
     "api_scan": [("attendance", "add")], "api_attendance_delete": [("attendance", "delete")],
     "api_stats": [("reports", "view")], "api_report_event": [("reports", "view")], "api_report_line": [("reports", "view")],
     "api_report_summary": [("reports", "view")],
     "api_export_event": [("reports", "print")], "api_export_line": [("reports", "print")], "api_export_summary": [("reports", "print")],
+    "api_wa_list": [("whatsapp", "view")], "api_wa_get": [("whatsapp", "view")], "api_wa_members": [("whatsapp", "view")],
+    "api_wa_create": [("whatsapp", "add")], "api_wa_sync": [("whatsapp", "add")], "api_wa_open": [("whatsapp", "edit")],
+    "api_wa_status": [("whatsapp", "edit")], "api_wa_member_set": [("whatsapp", "edit")],
     "api_org": [("org", "view")], "api_org_official_create": [("org", "add")], "api_org_official_update": [("org", "edit")],
     "api_org_official_delete": [("org", "delete")], "api_org_position_create": [("org", "add")],
 }

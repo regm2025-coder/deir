@@ -244,3 +244,15 @@ CREATE TABLE IF NOT EXISTS wa_deliveries (
   UNIQUE (announcement_id, member_id)
 );
 CREATE INDEX IF NOT EXISTS idx_wa_del_ann ON wa_deliveries(announcement_id);
+
+-- مزامنة العمل دون إنترنت: كل عملية قادمة من جهاز لها معرّف فريد؛ إعادة إرسالها تعيد النتيجة نفسها ولا تُنفَّذ مرتين
+CREATE TABLE IF NOT EXISTS sync_ops (
+  op_id       TEXT NOT NULL,
+  user_id     INTEGER NOT NULL REFERENCES users(id),
+  method      TEXT NOT NULL,
+  path        TEXT NOT NULL,
+  status_code INTEGER NOT NULL,
+  response    TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  PRIMARY KEY (op_id, user_id)
+);

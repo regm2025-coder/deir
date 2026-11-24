@@ -71,7 +71,8 @@ try:
         check("chip shows offline", "غير متصل" in page.inner_text("#sync-chip"))
         navs = page.eval_on_selector_all(".nav a", "els => els.filter(e => e.offsetParent !== null).map(e => e.dataset.nav)")
         page.goto(BASE + "/#/dashboard"); time.sleep(0.6)
-        check("offline restricted to scan only", page.evaluate("location.hash") == "#/scan", page.evaluate("location.hash"))
+        check("offline: other pages now open from the local copy (no forced redirect)", page.evaluate("location.hash") == "#/dashboard", page.evaluate("location.hash"))
+        page.goto(BASE + "/#/scan"); page.wait_for_selector("#mi", timeout=10000)
         # مسح يدوي
         page.fill("#mi", str(m1["no"])); page.press("#mi", "Enter")
         waitfor(lambda: "حُفظ على الجهاز" in page.inner_text("#result"))

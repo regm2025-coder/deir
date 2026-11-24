@@ -79,18 +79,19 @@
     const k = await crypto.subtle.importKey("raw", enc.encode(pw), "PBKDF2", false, ["deriveBits"]);
     return b64(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: iter }, k, 256));
   }
+  const pkeyOf = (u) => (u && (u.phone || (u.username ? "u:" + String(u.username).toLowerCase() : null))) || null;
   async function saveProfile(user, pw) {
-    if (!off.supported || !user || user.role !== "line_supervisor" || !user.phone || user.must_change_password) return;
+    if (!off.supported || !user || !pkeyOf(user) || user.must_change_password) return;
     const salt = crypto.getRandomValues(new Uint8Array(16));
     const verifier = await derive(pw, salt, PBKDF2_ITER); // قبل فتح المعاملة (تُغلق المعاملة عند أي await خارجي)
-    const prev = await wrap((await store("profiles")).get(user.phone));
+    const prev = await wrap((await store("profiles")).get(pkeyOf(user)));
     await wrap((await store("profiles", "readwrite")).put({
-      phone: user.phone, uid: user.id, user, salt: b64(salt), iter: PBKDF2_ITER, verifier,
+      phone: pkeyOf(user), uid: user.id, user, salt: b64(salt), iter: PBKDF2_ITER, verifier,
       saved_at: prev ? prev.saved_at : Date.now(), last_online_at: Date.now(),
     }));
   }
   async function touchProfile(user) {
-    const p = await wrap((await store("profiles")).get(user.phone));
+    const p = await wrap((await store("profiles")).get(pkeyOf(user)));
     if (p) { p.user = user; p.last_online_at = Date.now(); await wrap((await store("profiles", "readwrite")).put(p)); }
   }
   const hasProfile = async () => off.supported && (await wrap((await store("profiles")).count())) > 0;
@@ -104,8 +105,8 @@
 
   // بعد دخول ناجح عبر الإنترنت
   off.afterLogin = async (user, pw) => {
-    if (!off.supported || !user || user.role !== "line_supervisor") return;
-    try { await saveProfile(user, pw); await refreshBundle(user); } catch (e) { console.warn("offline profile not saved:", e && e.message); /* اختياري: لا يعطّل الدخول */ }
+    if (!off.supported || !user) return;
+    try { await saveProfile(user, pw); await refreshBundle(user).catch(() => {}); App.data && App.data.prefetch(true); } catch (e) { console.warn("offline profile not saved:", e && e.message); /* اختياري: لا يعطّل الدخول */ }
     fire();
   };
   // عند فتح التطبيق بجلسة سارية عبر الإنترنت
@@ -114,8 +115,9 @@
     await noteServerTime(s.server_time_ms);
     try { await kvSet("brand", { name: s.monastery_name, logoV: s.logo_v, cc: off.cc }); } catch { /* */ }
     const u = s.user;
-    if (off.supported && u && u.role === "line_supervisor" && !u.must_change_password) {
-      try { await touchProfile(u); await refreshBundle(u); } catch { /* */ }
+    if (off.supported && u && !u.must_change_password) {
+      try { await touchProfile(u); await refreshBundle(u).catch(() => {}); } catch { /* */ }
+      App.data && App.data.prefetch();
     }
   };
   off.updatePassword = async (pw) => {
@@ -130,7 +132,7 @@
     const bad = { ok: false, msg: "رقم الجوال أو كلمة المرور غير صحيحة" };
     const lk = await lockInfo();
     if (lk.until > Date.now()) return { ok: false, msg: "محاولات كثيرة خاطئة. انتظر " + Math.ceil((lk.until - Date.now()) / 60000) + " دقيقة" };
-    const phone = off.canonPhone(ident);
+    const phone = off.canonPhone(ident) || (/^[A-Za-z0-9_.-]{2,40}$/.test(String(ident || "").trim()) ? "u:" + String(ident).trim().toLowerCase() : null);
     const p = phone && (await wrap((await store("profiles")).get(phone)));
     if (!p) return { ok: false, msg: "لا توجد بيانات محفوظة لهذا الرقم على هذا الجهاز. سجّل الدخول عبر الإنترنت مرة واحدة أولاً." };
     const v = await derive(String(pw || ""), unb64(p.salt), p.iter);
@@ -143,15 +145,16 @@
     if (Date.now() - p.last_online_at > MAX_OFFLINE_DAYS * 86400e3) {
       return { ok: false, msg: `انتهت مهلة العمل دون إنترنت (${MAX_OFFLINE_DAYS} أيام). اتصل بالإنترنت وسجّل الدخول لتجديدها.` };
     }
-    memPw = String(pw); memPhone = phone; // في الذاكرة فقط لإعادة تسجيل الدخول تلقائياً عند عودة الاتصال
+    memPw = String(pw); memPhone = phone && phone.startsWith("u:") ? String(ident).trim() : phone; // في الذاكرة فقط لإعادة تسجيل الدخول تلقائياً عند عودة الاتصال
     App.state.user = p.user; App.state.offline = true; App.state.csrf = "";
     const brand = await kvGet("brand"); if (brand) Object.assign(App.state, { name: brand.name, logoV: brand.logoV });
     fire();
     return { ok: true };
   };
   off.forget = async () => {
-    if ((await off.counts()).pending) return { ok: false, msg: "توجد عمليات لم تُزامَن بعد. زامنها أولاً حتى لا تضيع." };
+    if ((await off.counts()).pending || (App.data && (await App.data.pendingCount() + (await App.data.unresolvedCount())))) return { ok: false, msg: "توجد عمليات لم تُزامَن أو تحتاج مراجعة. زامنها أولاً حتى لا تضيع." };
     for (const n of ["profiles", "rosters", "queue"]) await wrap((await store(n, "readwrite")).clear());
+    if (App.data) await App.data.wipe();
     fire(); return { ok: true };
   };
   off.afterLogout = () => { App.state.offline = false; memPw = null; memPhone = null; };
@@ -292,7 +295,7 @@
       const r = await api("/login", { method: "POST", body: { phone: memPhone, password: memPw } });
       App.state.csrf = r.csrf; App.state.offline = false; memPw = null;
       await App.refreshSession(); fire(); App.route_();
-      await off.sync();
+      await off.sync(); App.data && App.data.sync().then(() => App.data.prefetch(true));
     } catch (e) {
       if (e.network) return;
       App.state.offline = false; App.state.user = null; memPw = null;

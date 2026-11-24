@@ -888,15 +888,29 @@ def api_line_update(lid):
             u = d.execute("SELECT id FROM users WHERE id = ? AND role = 'line_supervisor'", (sup,)).fetchone()
             if not u:
                 raise ApiError("المشرف غير موجود", 404)
+    conflicts = []
+    base = data.get("_base")
+    if isinstance(base, dict):  # دمج على مستوى الحقل لتعديل قادم من جهاز دون إنترنت
+        mine = {"name": name, "region": region, "supervisor_id": sup}
+        cur = {"name": ln["name"], "region": ln["region"], "supervisor_id": ln["supervisor_id"]}
+        for k in list(mine):
+            if k not in base or mine[k] == base[k]:
+                mine[k] = cur[k]
+            elif cur[k] != base[k] and cur[k] != mine[k]:
+                conflicts.append({"field": k, "mine": mine[k], "theirs": cur[k]})
+                mine[k] = cur[k]
+        name, region, sup = mine["name"], mine["region"], mine["supervisor_id"]
     try:
         with tx() as t:
             t.execute("UPDATE lines SET name = ?, region = ?, supervisor_id = ? WHERE id = ?", (name, region, sup, lid))
             audit("line.update", "line", lid, {"name": name, "region": region, "supervisor_id": sup})
+            if conflicts:
+                audit("line.conflict", "line", lid, {"conflicts": conflicts})
     except DB.IntegrityError as e:
         if "supervisor_id" in str(e):
             raise ApiError("هذا المشرف مسؤول عن خط آخر", 409)
         raise ApiError("يوجد خط بنفس الاسم", 409)
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "conflicts": conflicts})
 
 
 @app.get("/api/supervisors")
@@ -1123,6 +1137,22 @@ def api_member_update(mid):
             raise ApiError("يوجد شخص مسجّل بنفس الاسم. هل تريد المتابعة؟", 409, code="duplicate", matches=dups)
     photo = old["photo"]
     new_photo = save_image(request.files["photo"]) if request.files.get("photo") else None
+    conflicts = []
+    base = None
+    try:
+        base = json.loads(request.form.get("_base") or "null")
+    except ValueError:
+        base = None
+    if isinstance(base, dict):  # تعديل قادم من جهاز كان دون إنترنت: دمج على مستوى الحقل دون فقد أي تعديل
+        mine = {"full_name": full_name, "region": region, "age": age, "line_id": line_id}
+        for k in list(mine):
+            if k not in base or mine[k] == base[k]:
+                mine[k] = old[k]            # لم يعدّله هذا الجهاز ⇒ نُبقي القيمة الحالية على الخادم
+            elif old[k] != base[k] and old[k] != mine[k]:
+                conflicts.append({"field": k, "mine": mine[k], "theirs": old[k]})  # عُدّل في مكانين بقيمتين مختلفتين
+                mine[k] = old[k]
+        full_name, region, age, line_id = mine["full_name"], mine["region"], mine["age"], mine["line_id"]
+        nn = norm_name(full_name)
     changes = {k: v for k, v in {"full_name": full_name, "region": region, "age": age, "line_id": line_id}.items()
                if v != old[k]}
     if new_photo:
@@ -1132,12 +1162,14 @@ def api_member_update(mid):
             d.execute("UPDATE members SET full_name=?, name_norm=?, region=?, age=?, line_id=?, photo=?, updated_at=?, updated_by=? WHERE id=?",
                       (full_name, nn, region, age, line_id, new_photo or photo, now_iso(), u["id"], mid))
             audit("member.update", "member", mid, changes)
+            if conflicts:  # القيمة المرفوضة محفوظة هنا ليراجعها المشرف ولا تضيع
+                audit("member.conflict", "member", mid, {"conflicts": conflicts})
     except Exception:
         remove_file(new_photo)
         raise
     if new_photo:
         remove_file(photo)
-    return jsonify({"ok": True, "member": member_dict(get_member(mid))})
+    return jsonify({"ok": True, "member": member_dict(get_member(mid)), "conflicts": conflicts})
 
 
 @app.post("/api/members/<int:mid>/active")
@@ -1189,7 +1221,7 @@ def api_cards():
     if not rows:
         raise ApiError("لا توجد بطاقات مطابقة ضمن صلاحياتك", 404)
     with tx():
-        audit("cards.print", "member", "", {"count": len(rows)})
+        audit("offline.prefetch.cards" if request.args.get("prefetch") == "1" else "cards.print", "member", "", {"count": len(rows)})
     return jsonify({
         "monastery_name": setting("monastery_name", "الدير"), "logo_v": setting("logo", "default"),
         "cards": [{**member_dict(r), "qr": f"DEIR1.{r['member_no']}.{r['qr_token']}"} for r in rows],
@@ -1206,13 +1238,14 @@ def event_dict(r):
 def api_offline_bundle():
     """حزمة العمل دون اتصال لمشرف الخط: المناسبات + أعضاء خطه فقط (بصمة SHA-256 لرمز QR لا الرمز نفسه)."""
     u = current_user()
-    if u["role"] != "line_supervisor":
-        raise ApiError("وضع عدم الاتصال متاح لمشرفي الخطوط فقط", 403)
-    ln = user_line(u)
     rows = []
-    if ln:
-        rows = db().execute("SELECT member_no, qr_token, full_name, region, active FROM members WHERE line_id = ? ORDER BY member_no",
-                            (ln["id"],)).fetchall()
+    if full_scope(u):
+        rows = db().execute("SELECT member_no, qr_token, full_name, region, active FROM members ORDER BY member_no").fetchall()
+    else:
+        ln = user_line(u)
+        if ln:
+            rows = db().execute("SELECT member_no, qr_token, full_name, region, active FROM members WHERE line_id = ? ORDER BY member_no",
+                                (ln["id"],)).fetchall()
     evs = db().execute("SELECT * FROM events ORDER BY id").fetchall()
     return jsonify({
         "server_time_ms": int(time.time() * 1000),
@@ -2118,7 +2151,7 @@ PERM_MAP = {
     "api_member_create": [("members", "add")], "api_member_update": [("members", "edit")], "api_member_active": [("members", "edit")],
     "api_member_attendance": [("members", "view")], "api_member_photo": [("members", "view")], "api_cards": [("members", "print")],
     "api_events": [("events", "view"), ("attendance", "view"), ("attendance", "add"), ("whatsapp", "add")], "api_event_update": [("events", "edit")],
-    "api_scan": [("attendance", "add")], "api_attendance_delete": [("attendance", "delete")],
+    "api_scan": [("attendance", "add")], "api_offline_bundle": [("attendance", "add")], "api_attendance_delete": [("attendance", "delete")],
     "api_stats": [("reports", "view")], "api_report_event": [("reports", "view")], "api_report_line": [("reports", "view")],
     "api_report_summary": [("reports", "view")],
     "api_export_event": [("reports", "print")], "api_export_line": [("reports", "print")], "api_export_summary": [("reports", "print")],
@@ -2146,6 +2179,39 @@ def official_gate():
     if not any(can(s_, a_, u) for s_, a_ in alts):
         need(*alts[0])
     return None
+
+
+@app.before_request
+def op_replay():
+    """عملية قادمة من الطابور المحلي بمعرّف فريد: إن سبق نجاحها نعيد النتيجة نفسها دون تنفيذ ثانٍ (يمنع تكرار الأعضاء/الحضور)."""
+    op = request.headers.get("X-Op-Id")
+    if not op or request.method not in ("POST", "PUT") or not request.path.startswith("/api/"):
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,64}", op):
+        raise ApiError("معرّف العملية غير صالح")
+    u = current_user()
+    if not u:
+        return None
+    r = db().execute("SELECT status_code, response FROM sync_ops WHERE op_id = ? AND user_id = ?", (op, u["id"])).fetchone()
+    if r:
+        resp = app.response_class(r["response"], status=r["status_code"], mimetype="application/json")
+        resp.headers["X-Replayed"] = "1"
+        return resp
+    return None
+
+
+@app.after_request
+def op_record(resp):
+    op = request.headers.get("X-Op-Id")
+    if (op and request.method in ("POST", "PUT") and 200 <= resp.status_code < 300 and not resp.headers.get("X-Replayed")
+            and request.path.startswith("/api/") and re.fullmatch(r"[A-Za-z0-9_-]{16,64}", op) and g.get("user")):
+        try:
+            with tx() as t:
+                t.execute("INSERT INTO sync_ops(op_id, user_id, method, path, status_code, response, created_at) VALUES (?,?,?,?,?,?,?)",
+                          (op, g.user["id"], request.method, request.path, resp.status_code, resp.get_data(as_text=True), now_iso()))
+        except Exception:  # سباق نادر: سُجّلت للتو
+            pass
+    return resp
 
 
 def _position_ids(raw):

@@ -35,7 +35,7 @@
           if (st.offlineLogin) {
             const o = await App.off.login(fieldVal(fd, "username"), fd.get("password"));
             if (!o.ok) return fail(o.msg);
-            st.offlineLogin = false; location.hash = "#/scan"; App.route_(); return;
+            st.offlineLogin = false; location.hash = App.state.user && App.state.user.role === "line_supervisor" ? "#/scan" : "#/dashboard"; App.route_(); return;
           }
           const r = await api("/login", { method: "POST", body: { phone: fieldVal(fd, "username"), password: fd.get("password") } });
           App.state.csrf = r.csrf; await App.refreshSession(); App.state.setup = { needed: false };

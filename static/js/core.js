@@ -84,8 +84,8 @@
     constructor(message, status, data) { super(message); this.status = status; this.data = data || {}; this.network = status === 0; }
   }
   App.ApiError = ApiError;
-  App.api = async (path, { method = "GET", body, form } = {}) => {
-    const opts = { method, credentials: "same-origin", headers: { "X-CSRF-Token": App.state.csrf } };
+  App.api = async (path, { method = "GET", body, form, headers } = {}) => {
+    const opts = { method, credentials: "same-origin", headers: { "X-CSRF-Token": App.state.csrf, ...(headers || {}) } };
     if (form) opts.body = form;
     else if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
     let r;
@@ -208,6 +208,7 @@
   const NAV = [
     { path: "/dashboard", label: "لوحة التحكم", icon: "home" },
     { path: "/members", label: "الأعضاء", icon: "users", perm: [["members", "view"]] },
+    { path: "/sync", label: "حالة المزامنة", icon: "refresh" },
     { path: "/scan", label: "مسح الحضور", icon: "scan", perm: [["attendance", "add"]] },
     { path: "/reports", label: "التقارير", icon: "chart", perm: [["reports", "view"]] },
     { path: "/supervisors", label: "المشرفون والخطوط", icon: "shield", roles: ["abbot", "official"], perm: [["supervisors", "view"]] },
@@ -274,8 +275,7 @@
     mountShell();
     const { path, q } = App.parseHash();
     $(".app").classList.toggle("offline-mode", !!App.state.offline);
-    if (App.state.offline && path !== "/scan") { location.hash = "#/scan"; return; } // دون إنترنت: المسح فقط
-    const r = routes[path];
+        const r = routes[path];
     if (!r || !allowed(r, App.state.user)) { location.hash = "#/dashboard"; return; }
     $$("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === path));
     const view = $("#view");

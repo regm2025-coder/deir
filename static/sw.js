@@ -1,7 +1,7 @@
 // نظام الدير — Service Worker: يخزّن واجهة التطبيق (HTML/CSS/JS/خطوط/أيقونات/مكتبة QR) ليعمل دون إنترنت.
 // لا تُخزَّن بيانات الأعضاء ولا أي طلب /api (باستثناء شعار الدير غير الحساس). عمليات الحضور تُحفظ في IndexedDB لا هنا.
-const CACHE = "deir-shell-v6";
-const SHELL = ["/", "/static/css/app.css", "/static/js/core.js", "/static/js/offline.js", "/static/js/pages.js", "/static/js/members.js", "/static/js/org.js", "/static/js/whatsapp.js",
+const CACHE = "deir-shell-v7";
+const SHELL = ["/", "/static/css/app.css", "/static/js/core.js", "/static/js/offdata.js", "/static/js/offline.js", "/static/js/pages.js", "/static/js/members.js", "/static/js/org.js", "/static/js/whatsapp.js",
   "/static/js/scan.js", "/static/js/cards.js", "/static/js/boot.js", "/static/img/emblem.svg", "/static/img/icon-192.png", "/static/img/icon-512.png",
   "/static/vendor/qrcode.js", "/static/vendor/jsQR.js", "/static/fonts/Tajawal-Regular.ttf", "/static/fonts/Tajawal-Medium.ttf",
   "/static/fonts/Tajawal-Bold.ttf", "/static/fonts/Tajawal-ExtraBold.ttf", "/manifest.webmanifest"];
@@ -15,6 +15,12 @@ self.addEventListener("activate", (e) => {
 self.addEventListener("fetch", (e) => {
   const req = e.request, url = new URL(req.url);
   if (req.method !== "GET" || url.origin !== location.origin) return;
+  // صور الأعضاء: تُحفظ في ذاكرة المتصفح الخاصة (للبطاقات دون إنترنت) وتُمسح بـ «نسيان بيانات الجهاز»
+  if (/^\/api\/(members|users)\/\d+\/photo$/.test(url.pathname)) {
+    e.respondWith(fetch(req).then((res) => { if (res.ok) { const copy = res.clone(); caches.open("deir-photos-v1").then((c) => c.put(req, copy)); } return res; })
+      .catch(() => caches.open("deir-photos-v1").then((c) => c.match(req, { ignoreSearch: true })).then((r) => r || Response.error())));
+    return;
+  }
   const isLogo = url.pathname === "/api/logo";
   if (url.pathname.startsWith("/api/") && !isLogo) return;
   const key = req.mode === "navigate" ? "/" : isLogo ? "/api/logo" : req;

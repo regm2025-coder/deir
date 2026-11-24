@@ -296,3 +296,15 @@ BEGIN
 END $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS trg_wa_check ON wa_deliveries;
 CREATE TRIGGER trg_wa_check BEFORE INSERT OR UPDATE OF status ON wa_deliveries FOR EACH ROW EXECUTE FUNCTION deir_wa_check();
+
+-- مزامنة العمل دون إنترنت (عمليات فريدة المعرّف؛ إعادة الإرسال لا تنفَّذ مرتين)
+CREATE TABLE IF NOT EXISTS sync_ops (
+  op_id       TEXT NOT NULL,
+  user_id     BIGINT NOT NULL REFERENCES users(id),
+  method      TEXT NOT NULL,
+  path        TEXT NOT NULL,
+  status_code INTEGER NOT NULL,
+  response    TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  PRIMARY KEY (op_id, user_id)
+);

@@ -289,3 +289,6 @@ html,body{overflow-x:hidden}
 .wa-row{display:flex;align-items:center;gap:.8rem;padding:.65rem 0;border-top:1px dashed var(--gold-200);flex-wrap:wrap}
 .wa-row:first-of-type{border-top:0}
 .wa-msg{white-space:pre-wrap;background:var(--gold-50);border:1px solid var(--gold-200);border-radius:10px;padding:.8rem;font:inherit;line-height:1.8}
+/* المزامنة */
+.stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.8rem}
+.stat-grid .card b{font-size:1.6rem;color:var(--gold-800)}

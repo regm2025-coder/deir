@@ -326,7 +326,8 @@ class T(unittest.TestCase):
         ses = Client().get("/api/session").json
         self.assertIn("server_time_ms", ses); self.assertEqual(ses["phone_cc"], "967")
         self.assertEqual(Client().get("/api/offline/bundle").status_code, 401)
-        self.assertEqual(self.abbot.get("/api/offline/bundle").status_code, 403)          # للمشرفين فقط
+        ab_b = self.abbot.get("/api/offline/bundle"); self.assertEqual(ab_b.status_code, 200)   # صار متاحاً لمشرف الدير (كل الأعضاء، بصمات فقط)
+        self.assertNotIn("qr_token", ab_b.get_data(as_text=True))
         b = self.sup1.get("/api/offline/bundle")
         self.assertEqual(b.status_code, 200)
         j = b.json

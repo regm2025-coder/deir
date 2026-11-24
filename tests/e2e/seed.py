@@ -23,7 +23,7 @@ for ph in ("771100001", "771100002"):  # تغيير كلمة المرور الم
     cl = A.app.test_client(); cs = cl.get("/api/session").json["csrf"]
     r = cl.post("/api/login", json={"phone": ph, "password": "Temp#Pass12"}, headers={"X-CSRF-Token": cs}); cs = r.json["csrf"]
     assert cl.post("/api/password", json={"old_password": "Temp#Pass12", "new_password": "New#Pass123"}, headers={"X-CSRF-Token": cs}).status_code == 200
-con = sqlite3.connect(os.environ["DEIR_DATA_DIR"] + "/deir.db")
-rows = con.execute("SELECT member_no, qr_token, full_name, line_id FROM members ORDER BY member_no").fetchall()
+with A.app.app_context():   # عبر طبقة قاعدة التطبيق نفسها فيعمل على SQLite وPostgreSQL
+    rows = [tuple(r) for r in A.db().execute("SELECT member_no, qr_token, full_name, line_id FROM members ORDER BY member_no").fetchall()]
 json.dump([{"no": r[0], "qr": f"DEIR1.{r[0]}.{r[1]}", "token": r[1], "name": r[2], "line": r[3]} for r in rows], open(os.environ["DEIR_E2E_OUT"] + "/members.json", "w"), ensure_ascii=False)
 print("seeded", len(rows))

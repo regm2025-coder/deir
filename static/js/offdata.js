@@ -199,8 +199,16 @@
       try { const r = await raw(path, opts); if (!internal && !/^\/(members(\/\d+)?(\?|$)|cards|regions)/.test(path)) cPut(path, r); return r; }
       catch (e) {
         if (!e.network || internal) throw e;
-        const r = await localGet(path);   // انقطع الاتصال: من النسخة المحلية (أو رسالة «لم تُحفظ بعد»)
-        App.off && App.off.markNetworkFailure && App.off.markNetworkFailure(); return r;
+        try { const r = await localGet(path); App.off && App.off.markNetworkFailure && App.off.markNetworkFailure(); return r; }   // انقطع الاتصال: من النسخة المحلية
+        catch (le) {
+          // لا نسخة محلية. إن كان الجهاز متصلاً فالمشكلة بطء/تعليق في الاستجابة لا غياب الإنترنت: نعيد المحاولة مرة بمهلة أطول بدل رسالة «لم تُحفظ بعد»
+          if (e.timeout && navigator.onLine !== false && !(App.off && App.off.online === false)) {
+            console.warn("[api] لا نسخة محلية لـ", path, "— إعادة المحاولة بمهلة أطول");
+            const r = await raw(path, { ...opts, timeout: 30000 }); if (!/^\/(members(\/\d+)?(\?|$)|cards|regions)/.test(path)) cPut(path, r); return r;
+          }
+          if (navigator.onLine !== false && !(App.off && App.off.online === false)) throw e;   // الخطأ الحقيقي (انتهاء المهلة…) لا رسالة النسخة المحلية
+          throw le;
+        }
       }
     }
     const q = D.supported && App.state.user ? qmatch(method, path) : null;
@@ -268,6 +276,8 @@
       const [lines, ev] = await Promise.all([get("/lines"), get("/events")]);
       await get("/stats"); await get("/reports/summary");
       if (u.role !== "line_supervisor") { await get("/supervisors"); await get("/org"); }
+      if (u.role === "abbot") { await get("/permissions"); await get("/permissions/log"); await get("/audit?page=1&q=&action="); }
+      if (u.role !== "line_supervisor") await get("/wa/announcements");
       for (const e of ((ev || {}).events || [])) await get("/reports/event/" + e.id);
       for (const l of ((lines || {}).lines || [])) await get("/reports/line/" + l.id);
       // الأعضاء كاملين (كل الحالات)

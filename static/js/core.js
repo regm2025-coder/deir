@@ -94,8 +94,10 @@
     const ac = typeof AbortController === "function" ? new AbortController() : null, tm = ac ? setTimeout(() => ac.abort(), timeout) : 0;
     if (ac) opts.signal = ac.signal;
     try { r = await fetch("/api" + path, opts); }
-    catch {
-      clearTimeout(tm); throw new ApiError(navigator.onLine === false ? "لا يوجد اتصال بالإنترنت. دخول مشرف الدير والمسؤولين يتطلب الإنترنت؛ مشرف الخط يستطيع الدخول دون اتصال بعد دخوله مرة واحدة." : "تعذّر الاتصال بالخادم. تحقق من الإنترنت وحاول مرة أخرى.", 0); }
+    catch (fe) {
+      const timedOut = !!(ac && ac.signal.aborted);
+      clearTimeout(tm); console.error("[api] فشل الطلب", method, path, timedOut ? "(انتهت المهلة " + timeout + "ms)" : "", fe);
+      const ne = new ApiError(timedOut && navigator.onLine !== false ? "انتهت مهلة الاتصال بالخادم. الخادم بطيء أو الشبكة ضعيفة؛ حاول مرة أخرى." : (navigator.onLine === false ? "لا يوجد اتصال بالإنترنت. دخول مشرف الدير والمسؤولين يتطلب الإنترنت؛ مشرف الخط يستطيع الدخول دون اتصال بعد دخوله مرة واحدة." : "تعذّر الاتصال بالخادم. تحقق من الإنترنت وحاول مرة أخرى."), 0); ne.timeout = timedOut; throw ne; }
     let data = {};
     try { data = await r.json(); } catch { /* غير JSON */ }
     clearTimeout(tm);

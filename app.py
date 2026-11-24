@@ -2303,16 +2303,28 @@ def _position_ids(raw):
     return ids
 
 
-def official_dict(r, d, admin):
-    pos = [x["position_id"] for x in d.execute("SELECT position_id FROM official_positions WHERE official_id = ?", (r["id"],))]
-    out = {"id": r["id"], "full_name": r["full_name"], "active": bool(r["active"]), "position_ids": pos,
-           "has_account": r["user_id"] is not None}
+def official_dicts(rows, d, admin):
+    """بيانات المسؤولين بأربعة استعلامات ثابتة (بدل ٣ استعلامات لكل مسؤول) — مهم مع Neon لأن كل استعلام رحلة شبكة."""
+    pos, accts = {}, {}
+    for x in d.execute("SELECT official_id, position_id FROM official_positions"):
+        pos.setdefault(x["official_id"], []).append(x["position_id"])
     if admin:
-        out["phone"] = r["phone"]
-        if r["user_id"]:
-            a = d.execute("SELECT active, must_change_password FROM users WHERE id = ?", (r["user_id"],)).fetchone()
-            out["account"] = {"active": bool(a["active"]), "must_change_password": bool(a["must_change_password"])} if a else None
+        for a in d.execute("SELECT id, active, must_change_password FROM users WHERE id IN (SELECT user_id FROM officials WHERE user_id IS NOT NULL)"):
+            accts[a["id"]] = {"active": bool(a["active"]), "must_change_password": bool(a["must_change_password"])}
+    out = {}
+    for r in rows:
+        o = {"id": r["id"], "full_name": r["full_name"], "active": bool(r["active"]), "position_ids": pos.get(r["id"], []),
+             "has_account": r["user_id"] is not None}
+        if admin:
+            o["phone"] = r["phone"]
+            if r["user_id"]:
+                o["account"] = accts.get(r["user_id"])
+        out[r["id"]] = o
     return out
+
+
+def official_dict(r, d, admin):
+    return official_dicts([r], d, admin)[r["id"]]
 
 
 @app.get("/api/org")
@@ -2324,7 +2336,7 @@ def api_org():
     pos = d.execute("SELECT * FROM org_positions ORDER BY sort_order, id").fetchall()
     offs = d.execute("SELECT * FROM officials ORDER BY id").fetchall()
     admin = can("org", "edit", u)
-    odicts = {o["id"]: official_dict(o, d, admin) for o in offs}
+    odicts = official_dicts(offs, d, admin)
     depts = []
     for code, label, note in DEPARTMENTS:
         plist = []
@@ -2488,6 +2500,13 @@ def grants_of(d, oid):
     return out
 
 
+def grants_all(d):
+    out = {}
+    for r in d.execute("SELECT official_id, section, action FROM official_permissions ORDER BY section"):
+        out.setdefault(r["official_id"], {}).setdefault(r["section"], []).append(r["action"])
+    return out
+
+
 def normalize_actions(section, actions):
     allowed = SECTION_ACTIONS[section]
     s_ = {a for a in actions if a in allowed}
@@ -2502,12 +2521,12 @@ def api_permissions():
     d = db()
     offs = d.execute("SELECT * FROM officials ORDER BY id").fetchall()
     pos = {p["id"]: p["title"] for p in d.execute("SELECT id, title FROM org_positions")}
-    res = []
+    res, ods, gr = [], official_dicts(offs, d, True), grants_all(d)
     for o in offs:
-        od = official_dict(o, d, True)
+        od = ods[o["id"]]
         res.append({"id": o["id"], "full_name": o["full_name"], "active": bool(o["active"]), "has_account": od["has_account"],
                     "account": od.get("account"), "phone": o["phone"],
-                    "positions": [pos[i] for i in od["position_ids"] if i in pos], "grants": grants_of(d, o["id"])})
+                    "positions": [pos[i] for i in od["position_ids"] if i in pos], "grants": gr.get(o["id"], {})})
     return jsonify({"sections": [{"code": c, "label": l, "actions": a} for c, l, a in SECTIONS], "actions": ACTION_LABELS, "officials": res})
 
 

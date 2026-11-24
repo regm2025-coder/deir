@@ -11,14 +11,17 @@
     for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (qr.isDark(r, c)) d += `M${c + m} ${r + m}h1v1h-1z`;
     return `<svg viewBox="0 0 ${n + 2 * m} ${n + 2 * m}" shape-rendering="crispEdges" role="img" aria-label="رمز QR"><rect width="100%" height="100%" fill="#fff"/><path d="${d}" fill="#000"/></svg>`;
   }
+  const CARD_TITLE = "لجنة الدير بدار المصطفى بتريم", CARD_MOTTO = "من خدم قدم";
   const cardHtml = (c, name, logo) => `<div class="idcard">
-    <div class="hd"><img src="${esc(logo)}" alt=""><div><b>${esc(name)}</b><small>بطاقة عضوية</small></div></div>
+    <div class="hd"><img src="${esc(logo)}" alt=""><div><b>${CARD_TITLE}</b><small>بطاقة عضوية</small></div></div>
     <div class="bd">
       ${c.has_photo ? `<img class="ph" src="${esc(App.memberPhoto(c))}" alt="">` : `<div class="ph">${esc(App.initials(c.full_name))}</div>`}
       <div class="info"><div class="nm">${esc(c.full_name)}</div>
-        <div class="kv"><i>المنطقة:</i> ${esc(c.region)}</div><div class="kv"><i>الخط:</i> ${esc(c.line_name)}</div>${c.phone ? `<div class="kv"><i>الجوال:</i> <span dir="ltr">${esc(App.fmtPhoneLocal(c.phone))}</span></div>` : ""}</div>
+        <div class="kv"><i>المنطقة:</i> ${esc(c.region)}</div><div class="kv"><i>الخط:</i> ${esc(c.line_name)}</div>
+        <div class="nobox"><span>رقم العضوية</span><b>${esc(c.member_no)}</b></div>
+        <div class="motto">${CARD_MOTTO}</div></div>
       <div class="qr">${qrSvg(c.qr)}</div></div>
-    <div class="ft"><span>رقم العضوية</span><span class="no">${c.member_no}</span></div></div>`;
+    <div class="ft"></div></div>`;
 
   App.route("/cards", async (view, q) => {
     App.setTitle("طباعة البطاقات");

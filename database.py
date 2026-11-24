@@ -22,7 +22,7 @@ _CONSTRAINT_KEYS = {
     "uq_lines_name": "lines.name",
     "uq_lines_supervisor": "lines.supervisor_id",
     "uq_users_phone": "users.phone",
-    "uq_officials_name": "officials.full_name",
+    "uq_officials_name": "officials.full_name", "uq_members_phone": "members.phone",
     "members_member_no_key": "members.member_no",
     "members_qr_token_key": "members.qr_token",
     "attendance_event_id_member_id_key": "attendance.event_id, attendance.member_id",
@@ -263,9 +263,16 @@ def _sqlite_whatsapp(conn):
     """أعمدة موافقة واتساب للأعضاء + محفّزات المنع، + رفع قيد أقسام الصلاحيات القديم دون فقد بيانات."""
     mcols = [r[1] for r in conn.execute("PRAGMA table_info(members)").fetchall()]
     for col, ddl in (("phone", "TEXT"), ("wa_consent", "INTEGER NOT NULL DEFAULT 0"), ("wa_consent_at", "TEXT"),
-                     ("wa_consent_by", "INTEGER REFERENCES users(id)")):
+                     ("wa_consent_by", "INTEGER REFERENCES users(id)"), ("wa_withdrawn_at", "TEXT")):
         if col not in mcols:
             conn.execute(f"ALTER TABLE members ADD COLUMN {col} {ddl}")
+    acols = [r[1] for r in conn.execute("PRAGMA table_info(wa_announcements)").fetchall()]
+    if "line_id" not in acols:
+        conn.execute("ALTER TABLE wa_announcements ADD COLUMN line_id INTEGER REFERENCES lines(id)")
+    try:  # لا تكرار لرقم الجوال بين المستفيدين. إن وُجد تكرار قديم يبقى المنع على مستوى التطبيق ولا تفشل التهيئة.
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_members_phone ON members(phone) WHERE phone IS NOT NULL")
+    except sqlite3.IntegrityError:
+        pass
     ok = "NOT EXISTS (SELECT 1 FROM members WHERE id = NEW.member_id AND wa_consent = 1 AND phone IS NOT NULL)"
     conn.execute(f"CREATE TRIGGER IF NOT EXISTS trg_wa_consent_ins BEFORE INSERT ON wa_deliveries WHEN {ok} "
                  "BEGIN SELECT RAISE(ABORT, 'لا موافقة على استقبال التنبيهات'); END")

@@ -16,6 +16,12 @@ from PIL import Image  # noqa: E402
 PHN = {"supa": "771000011", "supb": "771000012"}
 
 
+_PH = [770000000]
+def next_phone():
+    _PH[0] += 1
+    return str(_PH[0])
+
+
 class C:
     def __init__(self):
         self.c = A.app.test_client(); self.csrf = self.c.get("/api/session").json["csrf"]
@@ -45,7 +51,7 @@ class T(unittest.TestCase):
             cls.ab.post("/api/supervisors", {"phone": PHN[u], "password": "Temp#Pass12", "full_name": "مشرف " + u, "line_name": "خط " + u, "region": "م"})
             c = C(); c.login(u, "Temp#Pass12"); c.post("/api/password", {"old_password": "Temp#Pass12", "new_password": "New#Pass1234"}); cls.phones[u] = c
         cls.pa, cls.pb = cls.phones["supa"], cls.phones["supb"]
-        r = cls.pa.post("/api/members", data={"full_name": "أنطونيوس بولس سمعان", "region": "ح", "age": "20", "photo": (png(), "a.png")}, content_type="multipart/form-data")
+        r = cls.pa.post("/api/members", data={"full_name": "أنطونيوس بولس سمعان", "region": "ح", "age": "20", "phone": next_phone(), "photo": (png(), "a.png")}, content_type="multipart/form-data")
         cls.mid = r.json["member"]["id"]; cls.no = r.json["member"]["member_no"]
         cls.qr = cls.ab.get(f"/api/cards?ids={cls.mid}").json["cards"][0]["qr"]
         cls.con = A.connect()
@@ -128,7 +134,7 @@ class T(unittest.TestCase):
         self.assertTrue(path.name.startswith("deir-backup-")); self.assertGreaterEqual(len(mf["photos"]), 1)
         self.assertEqual(mf["photos_referenced_but_missing"], [])
         before = self.con.execute("SELECT COUNT(*) FROM members").fetchone()[0]
-        self.pa.post("/api/members", data={"full_name": "بعد النسخة تماماً", "region": "ح", "age": "9"}, content_type="multipart/form-data")
+        self.pa.post("/api/members", data={"full_name": "بعد النسخة تماماً", "region": "ح", "age": "9", "phone": next_phone()}, content_type="multipart/form-data")
         # استعادة في مجلد منفصل يحاكي خادماً جديداً
         tgt = os.path.join(TMP, "restored"); os.makedirs(tgt); shutil.copy(os.path.join(A.DATA_DIR, "deir.db"), tgt)
         m2, prev = bk.restore_backup(path, tgt)

@@ -68,7 +68,7 @@ try:
         o.evaluate("location.hash = '#/permissions'"); time.sleep(1.2)
         if "#/dashboard" not in o.url: o.evaluate("location.hash = '#/permissions'")
         time.sleep(2)
-        check("official cannot open permissions page", poll(lambda: "#/dashboard" in o.url), o.url)
+        check("official cannot open permissions page", poll(lambda: "#/dashboard" in o.evaluate("location.hash")), o.url)
         # فتح الإضافة ثم إغلاق الكل
         a.click('button.tgl[data-sec="members"][data-act="add"]')
         check("add granted", poll(lambda: db("SELECT COUNT(*) FROM official_permissions WHERE official_id=? AND section='members' AND action='add'", hid)[0][0] == 1))

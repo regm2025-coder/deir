@@ -54,8 +54,15 @@ try:
         # ---- إضافة وتعديل دون إنترنت
         pg.evaluate("location.hash='#/members'"); pg.wait_for_selector("#add"); n0 = db("SELECT COUNT(*) FROM members")[0][0]
         mid0 = db("SELECT id, region, age FROM members ORDER BY id LIMIT 1")[0]
-        pg.evaluate("""async (lid) => { const f = new FormData(); f.append('full_name','سمعان بولس إسحق'); f.append('region','الوادي'); f.append('age','17'); f.append('line_id', lid); await App.api('/members', {method:'POST', form:f}); }""", db("SELECT id FROM lines ORDER BY id")[0][0])
-        pg.evaluate("""async (id) => { const f = new FormData(); f.append('full_name', (await App.api('/members/'+id)).member.full_name); f.append('region','المحلية'); f.append('age','16'); await App.api('/members/'+id, {method:'PUT', form:f}); }""", mid0[0])
+        pg.evaluate("""async (lid) => { const f = new FormData(); f.append('full_name','سمعان بولس إسحق'); f.append('region','الوادي'); f.append('age','17'); f.append('phone','0771987654'); f.append('wa_consent','1'); f.append('line_id', lid); await App.api('/members', {method:'POST', form:f}); }""", db("SELECT id FROM lines ORDER BY id")[0][0])
+        pg.evaluate("""async (id) => { const f = new FormData(); f.append('full_name', (await App.api('/members/'+id)).member.full_name); f.append('region','المحلية'); f.append('age','16'); f.append('phone', '0771987655'); await App.api('/members/'+id, {method:'PUT', form:f}); }""", mid0[0])
+        res = pg.evaluate("""async (lid) => { const out = []; const t = async (fn) => { try { await fn(); out.push('queued'); } catch (e) { out.push(e.status); } };
+          const mk = (ph) => { const f = new FormData(); f.append('full_name','اسم آخر كامل'); f.append('region','x'); f.append('age','20'); f.append('line_id', lid); if (ph !== null) f.append('phone', ph); return f; };
+          await t(() => App.api('/members', {method:'POST', form: mk(null)}));
+          await t(() => App.api('/members', {method:'POST', form: mk('12')}));
+          await t(() => App.api('/members', {method:'POST', form: mk('0771987654')}));
+          return out; }""", db("SELECT id FROM lines ORDER BY id")[0][0])
+        check("offline: phone required / validated / unique (instant feedback)", res == [400, 400, 409], res)
         check("offline add/edit do not touch the server", db("SELECT COUNT(*) FROM members")[0][0] == n0)
         check("queued locally (2 ops)", idb_count(pg, "ops") == 2)
         pg.evaluate("location.hash='#/members?x=1'"); time.sleep(1); pg.evaluate("location.hash='#/members'"); time.sleep(1.2)
@@ -73,6 +80,7 @@ try:
         check("auto-sync after reconnect: one new member, no duplicates", poll(lambda: db("SELECT COUNT(*) FROM members")[0][0] == n0 + 1, 40), db("SELECT COUNT(*) FROM members")[0][0])
         row = db("SELECT region, age FROM members WHERE id=?", mid0[0])[0]
         check("conflict: server value kept for region, my non-conflicting age applied", row[0] == "من جهاز آخر" and row[1] == 16, row)
+        check("offline-added member synced with normalized phone + consent time", db("SELECT phone, wa_consent, wa_consent_at FROM members WHERE full_name = 'سمعان بولس إسحق'")[0][0] == "967771987654" and db("SELECT wa_consent_at FROM members WHERE full_name = 'سمعان بولس إسحق'")[0][0] is not None)
         check("conflicting local value preserved in audit", poll(lambda: any("المحلية" in x[0] for x in db("SELECT details FROM audit_log WHERE action='member.conflict'"))))
         pg.evaluate("location.hash='#/sync'"); pg.wait_for_selector(".wa-row", timeout=10000); time.sleep(1)
         t = pg.inner_text("#view")
@@ -102,7 +110,7 @@ try:
         check("official offline: view works, add button hidden", pg.locator("#add").is_hidden() and "مينا جرجس" in pg.inner_text("#view"))
         res = pg.evaluate("""async () => { try { const f = new FormData(); f.append('full_name','اسم مزور كامل'); f.append('region','x'); f.append('age','20'); f.append('line_id','1'); await App.api('/members', {method:'POST', form:f}); return 'queued'; } catch (e) { return 'denied:' + e.status; } }""")
         check("official cannot queue an operation beyond his permissions", res == "denied:403" and idb_count(pg, "ops") == 0, res)
-        pg.evaluate("location.hash='#/permissions'"); check("official cannot open permissions page offline", poll(lambda: "#/permissions" not in pg.url))
+        pg.evaluate("location.hash='#/permissions'"); check("official cannot open permissions page offline", poll(lambda: "permissions" not in pg.evaluate("location.hash")))
         res = pg.evaluate("""async () => { try { await App.api('/permissions/1', {method:'PUT', body:{preset:'all'}}); return 'ok'; } catch (e) { return 'denied'; } }""")
         check("sensitive operations refused offline", res == "denied")
         check("no JS page errors (official)", not errs, errs[:3]); print("shots:", OUT); br.close()

@@ -16,6 +16,12 @@ def png(color=(200, 150, 50), size=(300, 400)):
     b = io.BytesIO(); Image.new("RGB", size, color).save(b, "PNG"); b.seek(0); return b
 
 
+_PH = [770000000]
+def next_phone():
+    _PH[0] += 1
+    return str(_PH[0])
+
+
 class Client:
     def __init__(self):
         self.c = A.app.test_client(); self.csrf = self.c.get("/api/session").json["csrf"]
@@ -33,7 +39,7 @@ class Client:
 
 
 def member(c, name, region="الحي الأول", age=15, line_id=None, photo=True, force=False):
-    d = {"full_name": name, "region": region, "age": str(age)}
+    d = {"full_name": name, "region": region, "age": str(age), "phone": next_phone()}
     if line_id: d["line_id"] = str(line_id)
     if force: d["force"] = "1"
     if photo: d["photo"] = (png(), "p.png")
@@ -143,7 +149,7 @@ class T(unittest.TestCase):
     def test_12_validation_and_search(self):
         self.assertEqual(member(self.sup1, "اسم", photo=False).status_code, 400)
         self.assertEqual(member(self.sup1, "اسم ثنائي", age=0, photo=False).status_code, 400)
-        bad = self.sup1.post("/api/members", data={"full_name": "اسم ثنائي", "region": "x", "age": "5", "photo": (io.BytesIO(b"not an image"), "a.png")}, content_type="multipart/form-data")
+        bad = self.sup1.post("/api/members", data={"full_name": "اسم ثنائي", "region": "x", "age": "5", "phone": "771999111", "photo": (io.BytesIO(b"not an image"), "a.png")}, content_type="multipart/form-data")
         self.assertEqual(bad.status_code, 400)
         member(self.sup1, "أبانوب ماهر", photo=False)
         self.assertGreaterEqual(self.sup1.get("/api/members?q=ابانوب").json["total"], 1)  # تطبيع الهمزة

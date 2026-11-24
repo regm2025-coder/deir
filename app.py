@@ -995,6 +995,8 @@ def member_dict(r):
         "id": r["id"], "member_no": r["member_no"], "full_name": r["full_name"], "region": r["region"], "age": r["age"],
         "line_id": r["line_id"], "line_name": r["line_name"], "supervisor_name": r["supervisor_name"],
         "has_photo": bool(r["photo"]), "photo_v": r["updated_at"], "active": bool(r["active"]), "created_at": r["created_at"],
+        "phone": r["phone"], "phone_missing": not r["phone"], "wa_consent": bool(r["wa_consent"]),
+        "wa_consent_at": r["wa_consent_at"], "wa_withdrawn_at": r["wa_withdrawn_at"],
     }
 
 
@@ -1021,8 +1023,8 @@ def api_members():
     if q:
         qd = q.translate(_DIGITS)
         if qd.isdigit():
-            where.append("(CAST(m.member_no AS TEXT) LIKE ? ESCAPE '\\' OR m.name_norm LIKE ? ESCAPE '\\')")
-            params += [like_escape(qd) + "%", "%" + like_escape(norm_name(q)) + "%"]
+            where.append("(CAST(m.member_no AS TEXT) LIKE ? ESCAPE '\\' OR m.name_norm LIKE ? ESCAPE '\\' OR (LENGTH(?) >= 6 AND m.phone LIKE ? ESCAPE '\\'))")
+            params += [like_escape(qd) + "%", "%" + like_escape(norm_name(q)) + "%", qd, "%" + like_escape(qd.lstrip("0")) + "%"]
         else:
             where.append("m.name_norm LIKE ? ESCAPE '\\'")
             params.append("%" + like_escape(norm_name(q)) + "%")
@@ -1037,13 +1039,16 @@ def api_members():
         where.append("m.active = 1")
     elif status == "inactive":
         where.append("m.active = 0")
+    if request.args.get("no_phone") == "1":
+        where.append("(m.phone IS NULL OR m.phone = '')")
     page = max(1, to_int(request.args.get("page", 1), "الصفحة"))
     per = min(100, max(5, to_int(request.args.get("per", 25), "العدد")))
     d = db()
     total = d.execute("SELECT COUNT(*) FROM members m WHERE " + " AND ".join(where), params).fetchone()[0]
     rows = d.execute(MEMBER_SELECT + " WHERE " + " AND ".join(where) + " ORDER BY m.full_name LIMIT ? OFFSET ?",
                      [*params, per, (page - 1) * per]).fetchall()
-    return jsonify({"items": [member_dict(r) for r in rows], "total": total, "page": page, "per": per})
+    missing = d.execute("SELECT COUNT(*) FROM members m WHERE " + sc + " AND m.active = 1 AND (m.phone IS NULL OR m.phone = '')", scope_sql(u)[1]).fetchone()[0]
+    return jsonify({"items": [member_dict(r) for r in rows], "total": total, "page": page, "per": per, "missing_phone": missing})
 
 
 @app.get("/api/regions")
@@ -1081,6 +1086,46 @@ def parse_member_form(u, existing=None):
     return full_name, region, age, line_id
 
 
+def parse_member_extra(existing=None):
+    """رقم الجوال (إلزامي عند التسجيل) وموافقة واتساب (اختيارية، الافتراضي: غير موافق)."""
+    f = request.form
+    raw = f.get("phone")
+    if existing is None:
+        if not str(raw or "").strip():
+            raise ApiError("رقم الجوال مطلوب لتسجيل العضو")
+        phone = phone_check(raw)
+    elif raw is None:
+        phone = existing["phone"]            # حقل لم يُرسَل (عميل قديم): يبقى كما هو
+    elif not str(raw).strip():
+        if existing["phone"]:
+            raise ApiError("لا يمكن إزالة رقم الجوال المسجّل. عدّله أو اتركه كما هو")
+        phone = None                         # عضو قديم بلا رقم: يمكن تعديل بقية بياناته دون إلزامه
+    else:
+        phone = phone_check(raw)
+    c = f.get("wa_consent")
+    consent = bool(existing["wa_consent"]) if c is None and existing else (str(c).lower() in ("1", "true", "on"))
+    if consent and not phone:
+        raise ApiError("سجّل رقم الجوال قبل تسجيل الموافقة على تنبيهات واتساب")
+    return phone, consent
+
+
+def phone_taken(phone, exclude_id=None):
+    if phone and db().execute("SELECT 1 FROM members WHERE phone = ? AND id <> ?", (phone, exclude_id or 0)).fetchone():
+        raise ApiError("رقم الجوال هذا مسجّل لمستفيد آخر", 409, code="phone_taken")
+
+
+def consent_values(old, consent, u):
+    """(wa_consent, wa_consent_at, wa_consent_by, wa_withdrawn_at): وقت المنح أو السحب يُسجَّل عند أي تغيير فقط."""
+    was = bool(old["wa_consent"]) if old else False
+    if consent and not was:
+        return 1, now_iso(), u["id"], None
+    if not consent and was:
+        return 0, None, None, now_iso()
+    if old:
+        return (1 if was else 0), old["wa_consent_at"], old["wa_consent_by"], old["wa_withdrawn_at"]
+    return 0, None, None, None
+
+
 def find_duplicates(u, name_norm, exclude_id=None):
     rows = db().execute(
         "SELECT m.id, m.member_no, m.full_name, m.age, m.line_id, l.name AS line_name FROM members m "
@@ -1100,6 +1145,8 @@ def find_duplicates(u, name_norm, exclude_id=None):
 def api_member_create():
     u = current_user()
     full_name, region, age, line_id = parse_member_form(u)
+    phone, consent = parse_member_extra()
+    phone_taken(phone)
     nn = norm_name(full_name)
     force = request.form.get("force") == "1"
     dups = find_duplicates(u, nn)
@@ -1112,12 +1159,18 @@ def api_member_create():
             last = d.execute("SELECT MAX(member_no) FROM members").fetchone()[0]
             no = (last + 1) if last else FIRST_MEMBER_NO
             token = secrets.token_urlsafe(9)
+            wc = consent_values(None, consent, u)
             cur = d.execute(
-                "INSERT INTO members(member_no, qr_token, full_name, name_norm, region, age, photo, line_id, created_at, created_by, updated_at, updated_by) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (no, token, full_name, nn, region, age, photo, line_id, now_iso(), u["id"], now_iso(), u["id"]))
+                "INSERT INTO members(member_no, qr_token, full_name, name_norm, region, age, photo, line_id, created_at, created_by, updated_at, updated_by, "
+                "phone, wa_consent, wa_consent_at, wa_consent_by, wa_withdrawn_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (no, token, full_name, nn, region, age, photo, line_id, now_iso(), u["id"], now_iso(), u["id"], phone, *wc))
             audit("member.create", "member", cur.lastrowid,
-                  {"member_no": no, "full_name": full_name, "line_id": line_id, "forced_duplicate": bool(dups)})
+                  {"member_no": no, "full_name": full_name, "line_id": line_id, "forced_duplicate": bool(dups), "wa_consent": consent})
+    except DB.IntegrityError as e:
+        remove_file(photo)
+        if "phone" in str(e):
+            raise ApiError("رقم الجوال هذا مسجّل لمستفيد آخر", 409, code="phone_taken")
+        raise
     except Exception:
         remove_file(photo)
         raise
@@ -1130,6 +1183,7 @@ def api_member_update(mid):
     u = current_user()
     old = get_member(mid)
     full_name, region, age, line_id = parse_member_form(u, old)
+    phone, consent = parse_member_extra(old)
     nn = norm_name(full_name)
     if nn != old["name_norm"] and request.form.get("force") != "1":
         dups = find_duplicates(u, nn, mid)
@@ -1144,7 +1198,7 @@ def api_member_update(mid):
     except ValueError:
         base = None
     if isinstance(base, dict):  # تعديل قادم من جهاز كان دون إنترنت: دمج على مستوى الحقل دون فقد أي تعديل
-        mine = {"full_name": full_name, "region": region, "age": age, "line_id": line_id}
+        mine = {"full_name": full_name, "region": region, "age": age, "line_id": line_id, "phone": phone, "wa_consent": 1 if consent else 0}
         for k in list(mine):
             if k not in base or mine[k] == base[k]:
                 mine[k] = old[k]            # لم يعدّله هذا الجهاز ⇒ نُبقي القيمة الحالية على الخادم
@@ -1152,18 +1206,35 @@ def api_member_update(mid):
                 conflicts.append({"field": k, "mine": mine[k], "theirs": old[k]})  # عُدّل في مكانين بقيمتين مختلفتين
                 mine[k] = old[k]
         full_name, region, age, line_id = mine["full_name"], mine["region"], mine["age"], mine["line_id"]
+        phone, consent = mine["phone"], bool(mine["wa_consent"])
+        if consent and not phone:
+            consent = False
         nn = norm_name(full_name)
-    changes = {k: v for k, v in {"full_name": full_name, "region": region, "age": age, "line_id": line_id}.items()
+    if phone != old["phone"]:
+        phone_taken(phone, mid)
+    changes = {k: v for k, v in {"full_name": full_name, "region": region, "age": age, "line_id": line_id, "phone": phone}.items()
                if v != old[k]}
+    wc = consent_values(old, consent, u)
+    if wc[0] != old["wa_consent"]:
+        changes["wa_consent"] = bool(wc[0])
     if new_photo:
         changes["photo"] = "updated"
     try:
         with tx() as d:
-            d.execute("UPDATE members SET full_name=?, name_norm=?, region=?, age=?, line_id=?, photo=?, updated_at=?, updated_by=? WHERE id=?",
-                      (full_name, nn, region, age, line_id, new_photo or photo, now_iso(), u["id"], mid))
+            d.execute("UPDATE members SET full_name=?, name_norm=?, region=?, age=?, line_id=?, photo=?, updated_at=?, updated_by=?, "
+                      "phone=?, wa_consent=?, wa_consent_at=?, wa_consent_by=?, wa_withdrawn_at=? WHERE id=?",
+                      (full_name, nn, region, age, line_id, new_photo or photo, now_iso(), u["id"], phone, *wc, mid))
+            if not wc[0] and old["wa_consent"]:   # سُحبت الموافقة: تُلغى التنبيهات المعلّقة فوراً
+                d.execute("UPDATE wa_deliveries SET status = 'skipped', updated_at = ?, updated_by = ? WHERE member_id = ? AND status IN ('pending','opened','failed')",
+                          (now_iso(), u["id"], mid))
             audit("member.update", "member", mid, changes)
             if conflicts:  # القيمة المرفوضة محفوظة هنا ليراجعها المشرف ولا تضيع
                 audit("member.conflict", "member", mid, {"conflicts": conflicts})
+    except DB.IntegrityError as e:
+        remove_file(new_photo)
+        if "phone" in str(e):
+            raise ApiError("رقم الجوال هذا مسجّل لمستفيد آخر", 409, code="phone_taken")
+        raise
     except Exception:
         remove_file(new_photo)
         raise
@@ -1764,7 +1835,7 @@ def wa_compose(title, date, time_, location):
     return "\n".join(lines)
 
 
-def eligible_members(d, line_id=None):
+def eligible_members(d, line_id=None):  # من وافق صراحةً وله رقم فقط (اختيار خط معيّن اختياري)
     sql = ("SELECT m.id, m.line_id, m.phone, l.name AS line_name FROM members m JOIN lines l ON l.id = m.line_id "
            "WHERE m.active = 1 AND m.wa_consent = 1 AND m.phone IS NOT NULL")
     ps = []
@@ -1876,16 +1947,20 @@ def api_wa_create():
     size = to_int(data.get("group_size", 40), "حجم المجموعة", 5, 256)
     ev = data.get("event_id")
     ev = to_int(ev, "المناسبة", 1, 6) if ev not in (None, "") else None
+    ln = data.get("line_id")
+    ln = to_int(ln, "الخط") if ln not in (None, "") else None
+    if ln and not db().execute("SELECT 1 FROM lines WHERE id = ?", (ln,)).fetchone():
+        raise ApiError("الخط غير موجود", 404)
     with tx() as t:
-        aid = t.execute("INSERT INTO wa_announcements(title, event_id, event_date, event_time, location, message, group_size, created_at, created_by) "
-                        "VALUES (?,?,?,?,?,?,?,?,?)", (title, ev, date, time_, location, message, size, now_iso(), u["id"])).lastrowid
+        aid = t.execute("INSERT INTO wa_announcements(title, event_id, event_date, event_time, location, message, group_size, line_id, created_at, created_by) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?)", (title, ev, date, time_, location, message, size, ln, now_iso(), u["id"])).lastrowid
         n = 0
-        for m in eligible_members(t):
+        for m in eligible_members(t, ln):
             t.execute("INSERT INTO wa_deliveries(announcement_id, member_id, line_id, group_label, phone, status) VALUES (?,?,?,?,?, 'pending')",
                       (aid, m["id"], m["line_id"], m["line_name"], m["phone"]))
             n += 1
         assign_groups(t, aid, size)
-        audit("wa.announcement.create", "wa_announcement", aid, {"title": title, "recipients": n})
+        audit("wa.announcement.create", "wa_announcement", aid, {"title": title, "recipients": n, "line_id": ln})
     return jsonify({"ok": True, "id": aid, "recipients": n}), 201
 
 
@@ -1901,7 +1976,7 @@ def api_wa_sync(aid):
     with tx() as t:
         have = {r["member_id"] for r in t.execute("SELECT member_id FROM wa_deliveries WHERE announcement_id = ?", (aid,))}
         added = 0
-        for m in eligible_members(t):
+        for m in eligible_members(t, a["line_id"]):
             if m["id"] in have:
                 continue
             t.execute("INSERT INTO wa_deliveries(announcement_id, member_id, line_id, group_label, phone, status) VALUES (?,?,?,?,?, 'pending')",
@@ -2010,10 +2085,11 @@ def api_wa_member_set(mid):
     if consent and not phone:
         raise ApiError("سجّل رقم الجوال أولاً قبل تسجيل الموافقة")
     changed_consent = consent != bool(m["wa_consent"])
+    if phone != m["phone"]:
+        phone_taken(phone, mid)
+    wc = consent_values(m, consent, u)
     with tx() as t:
-        t.execute("UPDATE members SET phone = ?, wa_consent = ?, wa_consent_at = ?, wa_consent_by = ? WHERE id = ?",
-                  (phone, 1 if consent else 0, now_iso() if changed_consent and consent else (m["wa_consent_at"] if consent else None),
-                   u["id"] if changed_consent and consent else (m["wa_consent_by"] if consent else None), mid))
+        t.execute("UPDATE members SET phone = ?, wa_consent = ?, wa_consent_at = ?, wa_consent_by = ?, wa_withdrawn_at = ? WHERE id = ?", (phone, *wc, mid))
         if not consent:
             t.execute("UPDATE wa_deliveries SET status = 'skipped', updated_at = ?, updated_by = ? WHERE member_id = ? AND status IN ('pending','opened','failed')",
                       (now_iso(), u["id"], mid))

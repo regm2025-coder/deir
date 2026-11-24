@@ -5,7 +5,7 @@
   const { html, $, $$, icon, api, toast, busy, modal, esc } = App;
   const fv = (fd, k) => String(fd.get(k) || "").trim();
   const ST_CLS = { pending: "gray", opened: "warn", sent: "ok", failed: "err", skipped: "gray" };
-  const compose = (t, d, tm, loc) => ["السلام عليكم ورحمة الله وبركاته", "{الاسم}، نخبركم بـ «" + t + "»", d && "📅 التاريخ: " + d, tm && "🕐 الوقت: " + tm, loc && "📍 الموقع: " + loc,
+  const compose = (t, d, tm, loc, rem) => ["السلام عليكم ورحمة الله وبركاته", rem ? "{الاسم}، نذكّركم بموعد «" + t + "»" : "{الاسم}، نخبركم بـ «" + t + "»", d && "📅 التاريخ: " + d, tm && "🕐 الوقت: " + tm, loc && "📍 الموقع: " + loc,
     "نسأل الله لكم التوفيق. (للتوقف عن استقبال التنبيهات أخبروا مشرف خطكم)"].filter(Boolean).join("\n");
 
   App.route("/whatsapp", async (view, q) => {
@@ -20,7 +20,10 @@
 
   async function annList(box) {
     const d = await api("/wa/announcements");
-    box.innerHTML = html`${d.can_create ? html`<div class="row" style="margin-bottom:1rem"><button class="btn" id="newann">${icon("plus")} إعلان جديد</button></div>` : ""}
+    const evs = d.can_create ? await App.events().catch(() => []) : [];
+    box.innerHTML = html`${d.can_create ? html`<div class="row" style="margin-bottom:1rem"><button class="btn" id="newann">${icon("plus")} إعلان جديد</button></div>
+      <div class="card" style="margin-bottom:1rem"><div class="card-head"><h3>تذكير بمواعيد المناسبات</h3></div><p class="muted small">اضغط مناسبة لتجهيز رسالة تذكير لها (للموافقين فقط، أو لخط معيّن)، ثم أرسلها يدوياً.</p>
+        <div class="row" style="flex-wrap:wrap;gap:.5rem">${evs.map((e) => html`<button class="chip-btn" data-rem="${e.id}">${e.name}${e.event_date ? " • " + String(e.event_date).slice(0, 10) : ""}</button>`)}</div></div>` : ""}
       <div class="card"><div class="card-head"><h3>سجل الإعلانات</h3></div>
       ${d.items.length ? html`<div class="table-wrap"><table class="table stack-m"><thead><tr><th>المناسبة</th><th>التاريخ والوقت</th><th>الإبلاغ</th><th></th></tr></thead><tbody>
         ${d.items.map((a) => html`<tr><td data-l="المناسبة"><b>${a.title}</b><div class="small muted">${a.location || ""}</div></td>
@@ -28,14 +31,16 @@
           <td data-l="الإبلاغ"><span class="badge ok">${a.counts.sent} أُكِّد</span> <span class="badge warn">${a.counts.opened} بانتظار التأكيد</span> <span class="badge gray">${a.counts.pending} لم يُبلَّغ</span></td>
           <td><a class="btn sm ghost" href="#/whatsapp?id=${a.id}">فتح</a></td></tr>`)}</tbody></table></div>` : html`<div class="empty"><p>لا توجد إعلانات سابقة</p></div>`}</div>`.s;
     const b = $("#newann"); if (b) b.onclick = () => annModal();
+    $$("[data-rem]").forEach((x) => (x.onclick = () => annModal(evs.find((e) => e.id == x.dataset.rem))));
   }
 
-  async function annModal() {
-    const events = await App.events();
+  async function annModal(pre) {
+    const events = await App.events(), lines = App.state.user.role === "line_supervisor" ? [] : await App.lines();
     const m = modal({
       title: "إعلان مناسبة جديد",
       body: html`<form id="af" class="form-grid">
         <div class="field full"><label>المناسبة (اختياري: يملأ الاسم والتاريخ)</label><select class="select" name="event_id"><option value="">— مناسبة أخرى —</option>${events.map((e) => html`<option value="${e.id}" data-n="${e.name}" data-d="${e.event_date || ""}">${e.name}</option>`)}</select></div>
+        ${lines.length ? html`<div class="field full"><label>المستفيدون</label><select class="select" name="line_id"><option value="">كل الموافقين في جميع الخطوط</option>${lines.map((l) => html`<option value="${l.id}">الموافقون في خط: ${l.name}</option>`)}</select></div>` : ""}
         <div class="field full"><label>اسم المناسبة</label><input class="input" name="title" required></div>
         <div class="field"><label>التاريخ</label><input class="input" type="date" name="event_date"></div>
         <div class="field"><label>الوقت</label><input class="input" type="time" name="event_time"></div>
@@ -46,7 +51,8 @@
       foot: html`<button class="btn" id="save">إنشاء الإعلان</button><button class="btn ghost" data-close>إلغاء</button>`,
     });
     const f = $("#af", m.el); let edited = false;
-    const refresh = () => { if (!edited) f.message.value = compose(f.title.value, f.event_date.value, f.event_time.value, f.location.value); };
+    const refresh = () => { if (!edited) f.message.value = compose(f.title.value, f.event_date.value, f.event_time.value, f.location.value, !!pre); };
+    if (pre) { f.event_id.value = String(pre.id); f.title.value = "تذكير: " + pre.name; if (pre.event_date) f.event_date.value = String(pre.event_date).slice(0, 10); }
     f.message.addEventListener("input", () => (edited = true));
     ["title", "event_date", "event_time", "location"].forEach((k) => f[k].addEventListener("input", refresh));
     f.event_id.addEventListener("change", () => { const o = f.event_id.selectedOptions[0]; if (o && o.dataset.n) { f.title.value = o.dataset.n; if (o.dataset.d) f.event_date.value = o.dataset.d.slice(0, 10); } refresh(); });
@@ -54,7 +60,7 @@
     $("#save", m.el).onclick = (e) => busy(e.currentTarget, async () => {
       const fd = new FormData(f), msg = $("#msg", m.el); msg.hidden = true;
       try {
-        const r = await api("/wa/announcements", { method: "POST", body: { event_id: fd.get("event_id") || null, title: fv(fd, "title"), event_date: fv(fd, "event_date"), event_time: fv(fd, "event_time"), location: fv(fd, "location"), message: String(fd.get("message") || "").trim(), group_size: Number(fd.get("group_size")) } });
+        const r = await api("/wa/announcements", { method: "POST", body: { event_id: fd.get("event_id") || null, line_id: fd.get("line_id") || null, title: fv(fd, "title"), event_date: fv(fd, "event_date"), event_time: fv(fd, "event_time"), location: fv(fd, "location"), message: String(fd.get("message") || "").trim(), group_size: Number(fd.get("group_size")) } });
         m.close(); toast(`تم الإنشاء: ${r.recipients} مستفيد موافق`); location.hash = "#/whatsapp?id=" + r.id;
       } catch (err) { msg.textContent = err.message; msg.hidden = false; }
     });
@@ -103,7 +109,8 @@
     async function load() {
       const p = new URLSearchParams(Object.entries(f).filter(([, v]) => v));
       const d = await api("/wa/members?" + p);
-      $("#wlist").innerHTML = d.items.length ? html`<div class="table-wrap"><table class="table stack-m"><thead><tr><th>العضو</th><th>الخط</th><th>الجوال</th><th>الموافقة</th><th></th></tr></thead><tbody>
+      const wl_ = $("#wlist"); if (!wl_) return;
+      wl_.innerHTML = d.items.length ? html`<div class="table-wrap"><table class="table stack-m"><thead><tr><th>العضو</th><th>الخط</th><th>الجوال</th><th>الموافقة</th><th></th></tr></thead><tbody>
         ${d.items.map((m) => html`<tr><td data-l="العضو"><b>${m.full_name}</b> <span class="muted small">#${m.member_no}</span></td><td data-l="الخط">${m.line_name}</td>
           <td data-l="الجوال"><span dir="ltr">${m.phone || "—"}</span></td>
           <td data-l="الموافقة"><span class="badge ${m.consent ? "ok" : "gray"}">${m.consent ? "موافق" : "غير موافق"}</span></td>

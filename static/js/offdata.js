@@ -82,12 +82,19 @@
     if (opts.form) { const f = {}; let photo = null; for (const [k, v] of opts.form.entries()) { if (v instanceof Blob) photo = await blobToB64(v); else f[k] = v; } return { fields: f, photo }; }
     return { fields: opts.body || {}, photo: null };
   }
-  const FIELDS = ["full_name", "region", "age", "line_id"];
-  const memberFromFields = (f, extra = {}) => ({ full_name: f.full_name, region: f.region, age: Number(f.age) || 0, line_id: Number(f.line_id) || 0, ...extra });
-
+  const FIELDS = ["full_name", "region", "age", "line_id", "phone", "wa_consent"];
+  const cphone = (v) => { const s = String(v || "").trim(); return s && App.off && App.off.canonPhone ? App.off.canonPhone(s) : null; };
+  
   async function enqueue(q, path, opts, opId) {
     if (!localAllowed(q)) throw new App.ApiError("ليست لديك صلاحية هذه العملية (الصلاحيات المحفوظة على الجهاز).", 403);
     const { fields, photo } = await serialize(opts);
+    if ((q.kind === "member.create" || q.kind === "member.update") && fields.phone) {   // لا تكرار لرقم الجوال: نتحقق فوراً من النسخة المحلية
+      const c = cphone(fields.phone);
+      if (!c) throw new App.ApiError("رقم الجوال غير صالح. مثال: 777123456 أو 0777123456 أو +967777123456", 400);
+      const ds = (await membersLocal()) || [];
+      if (ds.some((m) => m.phone === c && m.id !== q.id)) throw new App.ApiError("رقم الجوال هذا مسجّل لمستفيد آخر", 409);
+    }
+    if (q.kind === "member.create" && !String(fields.phone || "").trim()) throw new App.ApiError("رقم الجوال مطلوب لتسجيل العضو", 400);
     const ops = await myOps(), live = ops.filter((o) => ACTIVE.has(o.status) && o.status !== "syncing");
     let label = "";
     if (q.kind === "member.create") label = "إضافة عضو: " + fields.full_name;
@@ -100,7 +107,7 @@
       }
       if (q.kind === "member.update") {
         const ds = (await cGet("members_all")) || [], m = ds.find((x) => x.id === q.id);
-        base = m ? { full_name: m.full_name, region: m.region, age: m.age, line_id: m.line_id } : null;
+        base = m ? { full_name: m.full_name, region: m.region, age: m.age, line_id: m.line_id, phone: m.phone || null, wa_consent: m.wa_consent ? 1 : 0 } : null;
         label = "تعديل عضو: " + (m ? m.full_name : "#" + q.id);
       } else if (q.kind === "member.active") {
         const ds = (await cGet("members_all")) || [], m = ds.find((x) => x.id === q.id);
@@ -117,7 +124,8 @@
     if (q.kind === "member.create") return { ok: true, queued: true, member: tempMember(fields, temp_id) };
     return { ok: true, queued: true, id: temp_id };
   }
-  const tempMember = (f, id) => ({ id, member_no: "قيد المزامنة", full_name: f.full_name, region: f.region, age: Number(f.age) || 0, line_id: Number(f.line_id) || 0, line_name: "", supervisor_name: null, has_photo: false, active: true, pending: true });
+  const tempMember = (f, id) => ({ id, member_no: "قيد المزامنة", full_name: f.full_name, region: f.region, age: Number(f.age) || 0, line_id: Number(f.line_id) || 0, line_name: "", supervisor_name: null, has_photo: false, active: true, pending: true,
+    phone: cphone(f.phone), phone_missing: !cphone(f.phone), wa_consent: f.wa_consent === "1" || f.wa_consent === 1, wa_consent_at: null, wa_withdrawn_at: null });
 
   // ---------- المحلّلات المحلية للقراءة
   async function membersLocal() {
@@ -128,7 +136,8 @@
     for (const o of (await myOps()).filter((x) => ACTIVE.has(x.status)).sort((a, b) => a.created - b.created)) {
       let p; try { p = await openOp(o); } catch { continue; }
       if (o.kind === "member.create") ds.push({ ...tempMember(p.fields, o.temp_id), line_name: lname(Number(p.fields.line_id)) });
-      else if (o.kind === "member.update") { const m = ds.find((x) => x.id === o.target); if (m) { for (const k of FIELDS) if (p.fields[k] !== undefined && p.fields[k] !== "") m[k] = k === "age" || k === "line_id" ? Number(p.fields[k]) : p.fields[k]; m.line_name = lname(m.line_id) || m.line_name; m.pending = true; } }
+      else if (o.kind === "member.update") { const m = ds.find((x) => x.id === o.target); if (m) { for (const k of FIELDS) if (p.fields[k] !== undefined && p.fields[k] !== "") m[k] = k === "age" || k === "line_id" ? Number(p.fields[k]) : k === "phone" ? cphone(p.fields[k]) || m.phone : k === "wa_consent" ? p.fields[k] === "1" || p.fields[k] === 1 : p.fields[k];
+        m.phone_missing = !m.phone; m.line_name = lname(m.line_id) || m.line_name; m.pending = true; } }
       else if (o.kind === "member.active") { const m = ds.find((x) => x.id === o.target); if (m) { m.active = !!p.fields.active; m.pending = true; } }
     }
     return ds;
@@ -151,11 +160,13 @@
       if (s === "active") r = r.filter((m) => m.active); else if (s === "inactive") r = r.filter((m) => !m.active);
       if (q.get("line_id")) r = r.filter((m) => m.line_id === Number(q.get("line_id")));
       if (q.get("region")) r = r.filter((m) => m.region === q.get("region"));
+      const missing = ds.filter((m) => m.active && !m.phone).length;
+      if (q.get("no_phone") === "1") r = r.filter((m) => !m.phone);
       const t = (q.get("q") || "").trim();
-      if (t) { const td = digits(t); r = r.filter((m) => (/^\d+$/.test(td) && String(m.member_no).startsWith(td)) || normName(m.full_name).includes(normName(t))); }
+      if (t) { const td = digits(t); r = r.filter((m) => (/^\d+$/.test(td) && (String(m.member_no).startsWith(td) || (m.phone || "").includes(td.replace(/^0/, "")))) || normName(m.full_name).includes(normName(t))); }
       r.sort((a, b) => a.full_name.localeCompare(b.full_name, "ar"));
       const per = Math.min(100, Math.max(5, Number(q.get("per")) || 25)), page = Math.max(1, Number(q.get("page")) || 1);
-      return { items: r.slice((page - 1) * per, page * per), total: r.length, page, per };
+      return { items: r.slice((page - 1) * per, page * per), total: r.length, page, per, missing_phone: missing };
     }
     let m;
     if ((m = p.match(/^\/members\/(-?\d+)$/))) { const ds = await membersLocal(); const x = ds && ds.find((y) => y.id === Number(m[1])); if (!x) throw miss(); return { member: x }; }

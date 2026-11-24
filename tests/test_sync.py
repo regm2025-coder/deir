@@ -12,6 +12,12 @@ def png():
     b = io.BytesIO(); Image.new("RGB", (120, 160), (190, 150, 60)).save(b, "PNG"); b.seek(0); return b
 
 
+_PH = [770000000]
+def next_phone():
+    _PH[0] += 1
+    return str(_PH[0])
+
+
 class C:
     def __init__(self):
         self.c = A.app.test_client(); self.csrf = self.c.get("/api/session").json["csrf"]
@@ -27,7 +33,7 @@ class C:
 
 
 def form(**f):
-    d = {k: str(v) for k, v in f.items()}; d["photo"] = (png(), "p.png"); return d
+    d = {k: str(v) for k, v in f.items()}; d.setdefault("phone", next_phone()); d["photo"] = (png(), "p.png"); return d
 
 
 class T(unittest.TestCase):

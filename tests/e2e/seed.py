@@ -17,7 +17,7 @@ lines = {l["name"]: l["id"] for l in c.get("/api/lines").json["lines"]}
 def png():
     b = io.BytesIO(); Image.new("RGB", (200, 260), (200, 150, 50)).save(b, "PNG"); b.seek(0); return b
 for name, ln in (("مينا جرجس", "خط1"), ("بيشوي سمير", "خط1"), ("كيرلس ناجي", "خط2")):
-    r = post(c, "/api/members", data={"full_name": name, "region": "الحي", "age": "15", "line_id": str(lines[ln]), "photo": (png(), "p.png")}, content_type="multipart/form-data")
+    r = post(c, "/api/members", data={"full_name": name, "region": "الحي", "age": "15", "phone": "77100%04d" % (sum(map(ord, name)) % 10000), "line_id": str(lines[ln]), "photo": (png(), "p.png")}, content_type="multipart/form-data")
     assert r.status_code == 201, r.json
 for ph in ("771100001", "771100002"):  # تغيير كلمة المرور المؤقتة
     cl = A.app.test_client(); cs = cl.get("/api/session").json["csrf"]

@@ -16,7 +16,7 @@
     <div class="bd">
       ${c.has_photo ? `<img class="ph" src="${esc(App.memberPhoto(c))}" alt="">` : `<div class="ph">${esc(App.initials(c.full_name))}</div>`}
       <div class="info"><div class="nm">${esc(c.full_name)}</div>
-        <div class="kv"><i>المنطقة:</i> ${esc(c.region)}</div><div class="kv"><i>الخط:</i> ${esc(c.line_name)}</div></div>
+        <div class="kv"><i>المنطقة:</i> ${esc(c.region)}</div><div class="kv"><i>الخط:</i> ${esc(c.line_name)}</div>${c.phone ? `<div class="kv"><i>الجوال:</i> <span dir="ltr">${esc(App.fmtPhoneLocal(c.phone))}</span></div>` : ""}</div>
       <div class="qr">${qrSvg(c.qr)}</div></div>
     <div class="ft"><span>رقم العضوية</span><span class="no">${c.member_no}</span></div></div>`;
 

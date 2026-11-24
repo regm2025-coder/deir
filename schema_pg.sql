@@ -308,3 +308,12 @@ CREATE TABLE IF NOT EXISTS sync_ops (
   created_at  TEXT NOT NULL,
   PRIMARY KEY (op_id, user_id)
 );
+
+-- رقم جوال المستفيد: وقت سحب الموافقة، وخط الإعلان، ومنع تكرار الرقم (دون فشل إن وُجد تكرار قديم)
+ALTER TABLE members ADD COLUMN IF NOT EXISTS wa_withdrawn_at TEXT;
+ALTER TABLE wa_announcements ADD COLUMN IF NOT EXISTS line_id BIGINT REFERENCES lines(id);
+DO $$ BEGIN
+  CREATE UNIQUE INDEX IF NOT EXISTS uq_members_phone ON members(phone) WHERE phone IS NOT NULL;
+EXCEPTION WHEN unique_violation THEN
+  RAISE NOTICE 'أرقام جوال مكررة قديمة: لم يُنشأ الفهرس الفريد، والمنع قائم في التطبيق';
+END $$;

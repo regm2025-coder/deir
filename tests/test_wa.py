@@ -8,6 +8,12 @@ import app as A  # noqa: E402
 from PIL import Image  # noqa: E402
 
 
+_PH = [770000000]
+def next_phone():
+    _PH[0] += 1
+    return str(_PH[0])
+
+
 class C:
     def __init__(self):
         self.c = A.app.test_client(); self.csrf = self.c.get("/api/session").json["csrf"]
@@ -34,10 +40,11 @@ class T(unittest.TestCase):
             c = C(); c.login(ph, "Temp#Pass12"); c.post("/api/password", {"old_password": "Temp#Pass12", "new_password": "New#Pass1234"}); cls.sup[ln] = c
         cls.mem = {}
         for i, (nm, ln) in enumerate((("مينا جرجس سمعان", "خط أ"), ("بيشوي سمير فهمي", "خط أ"), ("كيرلس ناجي عادل", "خط ب"), ("مرقس يوسف ثابت", "خط ب"))):
-            r = cls.sup[ln].post("/api/members", data={"full_name": nm, "region": "ح", "age": "15", "photo": (png(), "a.png")}, content_type="multipart/form-data")
+            r = cls.sup[ln].post("/api/members", data={"full_name": nm, "region": "ح", "age": "15", "phone": next_phone(), "photo": (png(), "a.png")}, content_type="multipart/form-data")
             assert r.status_code == 201, r.json
             cls.mem[nm.split()[0]] = r.json["member"]["id"]
         cls.con = A.connect()
+        cls.con.execute("UPDATE members SET phone = NULL")   # أعضاء قدامى بلا أرقام (حالة الترقية)
 
     def consent(self, name, line, phone="0771234567", on=True):
         r = self.sup[line].put(f"/api/wa/members/{self.mem[name]}", {"phone": phone, "consent": on}); self.assertEqual(r.status_code, 200, r.json); return r
@@ -133,7 +140,7 @@ class T(unittest.TestCase):
         lid = self.con.execute("SELECT line_id FROM members WHERE id = ?", (self.mem["مينا"],)).fetchone()["line_id"]
         c = self.sup["خط أ"]
         for i in range(6):
-            r = c.post("/api/members", data={"full_name": f"عضو{chr(0x0661 + i)} اختبار كبير", "region": "ح", "age": "20", "photo": (png(), "a.png")}, content_type="multipart/form-data")
+            r = c.post("/api/members", data={"full_name": f"عضو{chr(0x0661 + i)} اختبار كبير", "region": "ح", "age": "20", "phone": next_phone(), "photo": (png(), "a.png")}, content_type="multipart/form-data")
             self.assertEqual(r.status_code, 201, r.json)
             self.assertEqual(c.put(f"/api/wa/members/{r.json['member']['id']}", {"phone": f"07712340{i}0", "consent": True}).status_code, 200)
         aid = self.ab.post("/api/wa/announcements", {"title": "دفعات", "group_size": 5}).json["id"]

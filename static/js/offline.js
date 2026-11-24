@@ -116,6 +116,12 @@
     try { await kvSet("brand", { name: s.monastery_name, logoV: s.logo_v, cc: off.cc }); } catch { /* */ }
     const u = s.user;
     if (off.supported && u && !u.must_change_password) {
+      // جلسة قائمة قبل التحديث: لا ملف دخول محلي بعد (كلمة المرور لا تُعرف إلا عند تسجيل الدخول). نُنبّه المستخدم مرة.
+      try {
+        const has = await wrap((await store("profiles")).get(pkeyOf(u)));
+        App.state.noOfflineProfile = !has;
+        if (!has && !off._warned) { off._warned = true; toast("لتفعيل الدخول دون إنترنت على هذا الجهاز: سجّل الخروج ثم الدخول مرة واحدة وأنت متصل", "warn", 9000); }
+      } catch { /* */ }
       try { await touchProfile(u); await refreshBundle(u).catch(() => {}); } catch { /* */ }
       App.data && App.data.prefetch();
     }

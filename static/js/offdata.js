@@ -182,6 +182,9 @@
       const internal = /^\/(session|ping|offline\/|login)/.test(path);
       if (!D.supported || !App.state.user || internal && App.state.offline) return raw(path, opts);
       if (App.state.offline) return localGet(path);
+      // الشبكة معروفة الانقطاع (فحص الاتصال فشل): اقرأ محلياً مباشرة دون انتظار مهلة، وإن لم توجد نسخة جرّب الشبكة
+      if (!internal && App.off && App.off.online === false) { try { return await localGet(path); } catch { /* جرّب الشبكة */ } }
+      opts = { ...opts, timeout: opts.timeout || 6000 };
       try { const r = await raw(path, opts); if (!internal && !/^\/(members(\/\d+)?(\?|$)|cards|regions)/.test(path)) cPut(path, r); return r; }
       catch (e) {
         if (!e.network || internal) throw e;
@@ -192,8 +195,8 @@
     const q = D.supported && App.state.user ? qmatch(method, path) : null;
     if (!q) { if (App.state.offline && App.state.user && !/^\/(login|logout|session|password|profile|attendance\/scan)/.test(path)) throw needNet(); return raw(path, opts); }
     const opId = "op" + newId();
-    if (App.state.offline) return enqueue(q, path, opts, opId);
-    try { const r = await raw(path, { ...opts, headers: { "X-Op-Id": opId } }); D.refreshMembers(); return r; }
+    if (App.state.offline || (App.off && App.off.online === false)) return enqueue(q, path, opts, opId);
+    try { const r = await raw(path, { ...opts, headers: { "X-Op-Id": opId }, timeout: 15000 }); D.refreshMembers(); return r; }
     catch (e) { if (e.network) return enqueue(q, path, opts, opId); throw e; }
   };
 
@@ -302,6 +305,7 @@
       const n = (s) => ops.filter((o) => o.status === s).length, age = D.age();
       view.innerHTML = html`<div class="page-head"><div><h1>حالة المزامنة</h1><p>${App.state.offline || !navigator.onLine ? "أنت تعمل دون إنترنت" : "متصل"} • آخر تحديث للنسخة المحلية: ${age ? App.fmtTime(new Date(age).toISOString()) : "—"}</p></div>
         <div class="row"><button class="btn" id="sn" ${App.state.offline ? "disabled" : ""}>${icon("refresh")} مزامنة الآن</button><button class="btn ghost" id="pf" ${App.state.offline ? "disabled" : ""}>تحديث النسخة المحلية</button></div></div>
+        ${App.state.noOfflineProfile ? html`<div class="alert warn">الدخول دون إنترنت غير مفعّل بعد على هذا الجهاز: سجّل الخروج ثم سجّل الدخول مرة واحدة وأنت متصل بالإنترنت.</div>` : ""}
         <div class="stat-grid"><div class="card"><b>${n("pending") + n("syncing")}</b><br><span class="muted small">عمليات بانتظار الإرسال</span></div>
           <div class="card"><b>${att.pending || 0}</b><br><span class="muted small">عمليات حضور بانتظار الإرسال</span></div>
           <div class="card"><b>${n("failed")}</b><br><span class="muted small">فشلت</span></div><div class="card"><b>${n("conflict") + (att.review || 0)}</b><br><span class="muted small">تحتاج مراجعة</span></div></div>

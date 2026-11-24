@@ -84,15 +84,20 @@
     constructor(message, status, data) { super(message); this.status = status; this.data = data || {}; this.network = status === 0; }
   }
   App.ApiError = ApiError;
-  App.api = async (path, { method = "GET", body, form, headers } = {}) => {
+  App.api = async (path, { method = "GET", body, form, headers, timeout = 25000 } = {}) => {
     const opts = { method, credentials: "same-origin", headers: { "X-CSRF-Token": App.state.csrf, ...(headers || {}) } };
     if (form) opts.body = form;
     else if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
     let r;
+    // مهلة للطلب: الشبكة «المتصلة بلا إنترنت» (Wi‑Fi أو VPN ميّت) تعلّق الطلب ولا تفشله، فنقطعه ليعمل الرجوع للنسخة المحلية
+    const ac = typeof AbortController === "function" ? new AbortController() : null, tm = ac ? setTimeout(() => ac.abort(), timeout) : 0;
+    if (ac) opts.signal = ac.signal;
     try { r = await fetch("/api" + path, opts); }
-    catch { throw new ApiError(navigator.onLine === false ? "لا يوجد اتصال بالإنترنت. دخول مشرف الدير والمسؤولين يتطلب الإنترنت؛ مشرف الخط يستطيع الدخول دون اتصال بعد دخوله مرة واحدة." : "تعذّر الاتصال بالخادم. تحقق من الإنترنت وحاول مرة أخرى.", 0); }
+    catch {
+      clearTimeout(tm); throw new ApiError(navigator.onLine === false ? "لا يوجد اتصال بالإنترنت. دخول مشرف الدير والمسؤولين يتطلب الإنترنت؛ مشرف الخط يستطيع الدخول دون اتصال بعد دخوله مرة واحدة." : "تعذّر الاتصال بالخادم. تحقق من الإنترنت وحاول مرة أخرى.", 0); }
     let data = {};
     try { data = await r.json(); } catch { /* غير JSON */ }
+    clearTimeout(tm);
     if (!r.ok) {
       if (r.status === 401 && App.state.user) { App.state.user = null; App.toast("انتهت الجلسة، سجّل الدخول من جديد", "warn"); route(); }
       if (r.status === 403 && data.must_change_password && App.state.user) { App.state.user.must_change_password = true; route(); }
@@ -302,7 +307,7 @@
   banner();
 
   App.refreshSession = async () => {
-    const s = await App.api("/session");
+    const s = await App.api("/session", { timeout: 4500 });
     Object.assign(App.state, { csrf: s.csrf, user: s.user, name: s.monastery_name, logoV: s.logo_v, setup: { needed: s.setup_needed, codeRequired: s.setup_code_required } });
     return s;
   };

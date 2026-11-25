@@ -187,7 +187,7 @@
   }
 
   // ---------- واجهة الخادم المستبدَلة
-  App.api = async (path, opts = {}) => {
+  const core = async (path, opts = {}) => {
     const method = (opts.method || "GET").toUpperCase();
     if (method === "GET") {
       const internal = /^\/(session|ping|offline\/|login)/.test(path);
@@ -215,9 +215,29 @@
     if (!q) { if (App.state.offline && App.state.user && !/^\/(login|logout|session|password|profile|attendance\/scan)/.test(path)) throw needNet(); return raw(path, opts); }
     const opId = "op" + newId();
     if (App.state.offline || (App.off && App.off.online === false)) return enqueue(q, path, opts, opId);
-    try { const r = await raw(path, { ...opts, headers: { "X-Op-Id": opId }, timeout: 15000 }); D.refreshMembers(); return r; }
+    try { const r = await raw(path, { ...opts, headers: { "X-Op-Id": opId }, timeout: 15000 }); D.afterWrite(q, path, r); return r; }
     catch (e) { if (e.network) return enqueue(q, path, opts, opId); throw e; }
   };
+
+  // ---------- ذاكرة قصيرة العمر (٢٠ ثانية) للبيانات المرجعية الصغيرة التي تطلبها صفحات كثيرة (الخطوط، المناطق، المناسبات…)
+  // + دمج الطلبات المتطابقة الجارية في طلب واحد. تُفرَّغ فور أي عملية كتابة، فلا يرى المستخدم بيانات قديمة بعد تعديله.
+  const MEMO = new Map(), MEMO_RE = /^\/(lines|regions|events|supervisors|org)$/, MEMO_TTL = 20000;
+  const inflight = new Map();
+  App.api = (path, opts = {}) => {
+    const method = (opts.method || "GET").toUpperCase();
+    if (method !== "GET") {
+      return core(path, opts).then((r) => { MEMO.clear(); return r; }, (e) => { MEMO.clear(); throw e; });
+    }
+    if (App.state.offline || opts.fresh) return core(path, opts);
+    const key = (App.state.user ? App.state.user.id : "") + "|" + path;
+    const hit = MEMO.get(key);
+    if (hit && MEMO_RE.test(path) && Date.now() - hit.t < MEMO_TTL) return Promise.resolve(structuredClone(hit.v));
+    if (inflight.has(key)) return inflight.get(key).then((v) => structuredClone(v));
+    const p = core(path, opts).then((r) => { if (MEMO_RE.test(path)) MEMO.set(key, { t: Date.now(), v: r }); return r; });
+    inflight.set(key, p); const done = () => inflight.delete(key); p.then(done, done);
+    return p.then((v) => structuredClone(v));
+  };
+  D.memoClear = () => MEMO.clear();
 
   // ---------- المزامنة
   let syncing = false;
@@ -267,40 +287,64 @@
   // ---------- التحميل المسبق لحفظ نسخة محلية
   let lastPre = 0, pre = false;
   const get = async (p) => { try { const r = await raw(p); await cPut(p, r); return r; } catch { return null; } };
+  const pool = async (items, n, fn) => { let i = 0; await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) await fn(items[i++]); })); };
+  const PRE_TTL = 10 * 60e3;
   D.prefetch = async (force = false) => {
     if (pre || !D.supported || !App.state.user || App.state.offline || !navigator.onLine) return;
-    if (!force && Date.now() - lastPre < 10 * 60e3) return;
+    if (!force && Date.now() - lastPre < PRE_TTL) return;
+    // وقت آخر تحميل محفوظ على الجهاز: لا نعيد تنزيل كل شيء عند كل فتح للتطبيق (كانت ~٣٠ طلباً و~١ م.ب عند كل فتح)
+    if (!force) { const at = await cGet("prefetch_at"); if (at && Date.now() - at < PRE_TTL && (await cGet("members_all"))) { lastPre = at; return; } }
     pre = true;
     try {
       const u = App.state.user;
-      const [lines, ev] = await Promise.all([get("/lines"), get("/events")]);
-      await get("/stats"); await get("/reports/summary");
-      if (u.role !== "line_supervisor") { await get("/supervisors"); await get("/org"); }
-      if (u.role === "abbot") { await get("/permissions"); await get("/permissions/log"); await get("/audit?page=1&q=&action="); }
-      if (u.role !== "line_supervisor") await get("/wa/announcements");
-      for (const e of ((ev || {}).events || [])) await get("/reports/event/" + e.id);
-      for (const l of ((lines || {}).lines || [])) await get("/reports/line/" + l.id);
-      // الأعضاء كاملين (كل الحالات)
-      let page = 1, all = [], ok = true;
-      for (;;) {
-        let r; try { r = await raw(`/members?status=all&per=100&page=${page}`); } catch { ok = false; break; }
-        all = all.concat(r.items); if (all.length >= r.total || !r.items.length) break; page++;
-      }
+      // ١) الأعضاء أولاً (الأهم دون إنترنت) — صفحات متوازية بعد الأولى
+      let all = [], ok = true;
+      try {
+        const first = await raw("/members?status=all&per=100&page=1"); all = first.items.slice();
+        const pages = Math.ceil(first.total / 100), rest = Array.from({ length: Math.max(0, pages - 1) }, (_, i) => i + 2), got = {};
+        await pool(rest, 3, async (pg) => { got[pg] = (await raw(`/members?status=all&per=100&page=${pg}`)).items; });
+        for (const pg of rest) all = all.concat(got[pg] || []);
+        if (all.length < first.total) ok = false;
+      } catch { ok = false; }
+      if (ok) await cPut("members_all", all);
+      // ٢) بقية البيانات المرجعية بتوازٍ محدود (٣ طلبات معاً) بدل طلب واحد بعد الآخر
+      const base = ["/lines", "/events", "/stats", "/reports/summary"];
+      if (u.role !== "line_supervisor") base.push("/supervisors", "/org", "/wa/announcements");
+      if (u.role === "abbot") base.push("/permissions", "/permissions/log", "/audit?page=1&q=&action=");
+      const res = {}; await pool(base, 3, async (p) => { res[p] = await get(p); });
+      const jobs = [];
+      for (const e of ((res["/events"] || {}).events || [])) jobs.push("/reports/event/" + e.id);
+      for (const l of ((res["/lines"] || {}).lines || [])) jobs.push("/reports/line/" + l.id);
+      await pool(jobs, 3, get);
       if (ok) {
-        await cPut("members_all", all);
         const act = all.filter((m) => m.active), cards = {}; let meta = null, cok = true;
-        for (let i = 0; i < act.length; i += 100) {
-          try { const r = await raw(`/cards?prefetch=1&ids=${act.slice(i, i + 100).map((m) => m.id).join(",")}`); meta = { monastery_name: r.monastery_name, logo_v: r.logo_v }; r.cards.forEach((c) => (cards[c.id] = c)); } catch (e) { if (e.status !== 403) cok = false; break; }
-        }
+        const chunks = []; for (let i = 0; i < act.length; i += 100) chunks.push(act.slice(i, i + 100));
+        await pool(chunks, 2, async (ch) => {
+          try { const r = await raw(`/cards?prefetch=1&ids=${ch.map((m) => m.id).join(",")}`); meta = { monastery_name: r.monastery_name, logo_v: r.logo_v }; r.cards.forEach((c) => (cards[c.id] = c)); } catch (e) { if (e.status !== 403) cok = false; }
+        });
         if (Object.keys(cards).length && cok) { await cPut("cards_all", cards); await cPut("cards_meta", meta); }
-        const pics = all.filter((m) => m.has_photo); let i = 0;   // الصور تُحفظ في ذاكرة المتصفح الخاصة عبر الـ Service Worker
-        await Promise.all(Array.from({ length: 4 }, async () => { while (i < pics.length) { const m = pics[i++]; try { await fetch(App.memberPhoto(m), { credentials: "same-origin" }); } catch { /* */ } } }));
+        // الصور: فقط غير المحفوظة بعد (عنوانها يحمل رقم نسخة فلا حاجة لإعادة جلب المحفوظ)
+        let pc = null; try { pc = await caches.open("deir-photos-v1"); } catch { /* */ }
+        const pics = []; for (const m of all.filter((x) => x.has_photo)) { const url = App.memberPhoto(m); if (!pc || !(await pc.match(url))) pics.push(url); }
+        await pool(pics, 4, async (url) => { try { await fetch(url, { credentials: "same-origin" }); } catch { /* */ } });
       }
-      lastPre = Date.now(); document.dispatchEvent(new Event("data:change"));
+      lastPre = Date.now(); await cPut("prefetch_at", lastPre); document.dispatchEvent(new Event("data:change"));
     } finally { pre = false; }
   };
   D.age = () => lastPre;
   // تحديث خفيف (الأعضاء والخطوط فقط) بعد كل عملية ناجحة حتى لا تتأخر النسخة المحلية
+  // بعد كتابة ناجحة: نحدّث النسخة المحلية بالعنصر المتغيّر وحده (بدل إعادة تنزيل كل الأعضاء بعد كل حفظ)
+  D.afterWrite = async (q, path, r) => {
+    try {
+      if (q.kind === "member.create" && r && r.member) { const ds = (await cGet("members_all")) || null; if (ds) { ds.push(r.member); await cPut("members_all", ds); } }
+      else if (q.kind === "member.update" || q.kind === "member.active") {
+        const g = await raw("/members/" + q.id), ds = await cGet("members_all");
+        if (ds && g && g.member) { const i = ds.findIndex((x) => x.id === q.id); if (i >= 0) ds[i] = g.member; else ds.push(g.member); await cPut("members_all", ds); }
+      } else if (q.kind.startsWith("line.")) await get("/lines");
+      if (q.kind.startsWith("member.")) await get("/lines");   // أعداد الأعضاء في الخطوط
+      document.dispatchEvent(new Event("data:change"));
+    } catch { D.refreshMembers(); }
+  };
   D.refreshMembers = async () => {
     try {
       await get("/lines"); let page = 1, all = [];

@@ -30,9 +30,7 @@ from functools import wraps
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import openpyxl
 from flask import Flask, g, jsonify, request, send_file, send_from_directory, session
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from PIL import Image, ImageOps
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -443,7 +441,10 @@ def full_scope(u):
 
 
 def user_line(u):
-    return db().execute("SELECT * FROM lines WHERE supervisor_id = ?", (u["id"],)).fetchone()
+    cache = g.setdefault("_user_line", {})   # مرة واحدة لكل طلب (كانت تُنفَّذ عند كل scope_sql)
+    if u["id"] not in cache:
+        cache[u["id"]] = db().execute("SELECT * FROM lines WHERE supervisor_id = ?", (u["id"],)).fetchone()
+    return cache[u["id"]]
 
 
 def scope_sql(u, alias="m"):
@@ -613,13 +614,14 @@ def setting(key, default=""):
 def api_session():
     d = db()
     u = current_user()
+    st = {r["key"]: r["value"] for r in d.execute("SELECT key, value FROM settings WHERE key IN ('monastery_name', 'logo')")}   # استعلام واحد بدل اثنين
     return jsonify({
         "csrf": session["csrf"],
-        "setup_needed": d.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0,
+        "setup_needed": False if u else d.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0,   # مستخدم مسجَّل ⇒ الإعداد منتهٍ حتماً
         "setup_code_required": bool(os.environ.get("DEIR_SETUP_CODE")),
         "user": user_public(u) if u else None,
-        "monastery_name": setting("monastery_name", "الدير"),
-        "logo_v": setting("logo", "default"),
+        "monastery_name": st.get("monastery_name", "الدير"),
+        "logo_v": st.get("logo", "default"),
         "server_time_ms": int(time.time() * 1000),
         "phone_cc": PHONE_CC,
     })
@@ -1044,10 +1046,15 @@ def api_members():
     page = max(1, to_int(request.args.get("page", 1), "الصفحة"))
     per = min(100, max(5, to_int(request.args.get("per", 25), "العدد")))
     d = db()
-    total = d.execute("SELECT COUNT(*) FROM members m WHERE " + " AND ".join(where), params).fetchone()[0]
-    rows = d.execute(MEMBER_SELECT + " WHERE " + " AND ".join(where) + " ORDER BY m.full_name LIMIT ? OFFSET ?",
-                     [*params, per, (page - 1) * per]).fetchall()
-    missing = d.execute("SELECT COUNT(*) FROM members m WHERE " + sc + " AND m.active = 1 AND (m.phone IS NULL OR m.phone = '')", scope_sql(u)[1]).fetchone()[0]
+    # استعلام واحد: الصفحة + الإجمالي (نافذة COUNT OVER) + عدد من بلا جوال (استعلام فرعي ثابت) — كانت ٣ رحلات إلى القاعدة
+    rows = d.execute("SELECT x.*, COUNT(*) OVER () AS _total, (SELECT COUNT(*) FROM members m WHERE " + sc + " AND m.active = 1 AND (m.phone IS NULL OR m.phone = '')) AS _missing FROM ("
+                     + MEMBER_SELECT + " WHERE " + " AND ".join(where) + ") x ORDER BY x.full_name LIMIT ? OFFSET ?",
+                     [*scope_sql(u)[1], *params, per, (page - 1) * per]).fetchall()
+    if rows:
+        total, missing = rows[0]["_total"], rows[0]["_missing"]
+    else:   # صفحة فارغة (خلف النهاية أو بلا نتائج): نحسب الإجمالي بشكل منفصل
+        total = d.execute("SELECT COUNT(*) FROM members m WHERE " + " AND ".join(where), params).fetchone()[0]
+        missing = d.execute("SELECT COUNT(*) FROM members m WHERE " + sc + " AND m.active = 1 AND (m.phone IS NULL OR m.phone = '')", scope_sql(u)[1]).fetchone()[0]
     return jsonify({"items": [member_dict(r) for r in rows], "total": total, "page": page, "per": per, "missing_phone": missing})
 
 
@@ -1074,8 +1081,10 @@ def parse_member_form(u, existing=None):
     age = to_int(f.get("age"), "العمر", 1, 120)
     if full_scope(u):
         line_id = to_int(f.get("line_id", existing["line_id"] if existing else ""), "الخط")
-        if not db().execute("SELECT 1 FROM lines WHERE id = ?", (line_id,)).fetchone():
+        li = db().execute("SELECT l.name, su.full_name AS sup FROM lines l LEFT JOIN users su ON su.id = l.supervisor_id WHERE l.id = ?", (line_id,)).fetchone()
+        if not li:
             raise ApiError("الخط غير موجود", 404)
+        g.line_info = (li["name"], li["sup"])
     else:
         ln = user_line(u)
         if not ln:
@@ -1083,6 +1092,7 @@ def parse_member_form(u, existing=None):
         if f.get("line_id") and to_int(f.get("line_id"), "الخط") != ln["id"]:
             raise ApiError("لا يمكنك التسجيل أو النقل إلى خط آخر", 403)
         line_id = ln["id"]
+        g.line_info = (ln["name"], u["full_name"])
     return full_name, region, age, line_id
 
 
@@ -1153,19 +1163,26 @@ def api_member_create():
     if dups and not force:
         raise ApiError("يوجد شخص مسجّل بنفس الاسم. هل تريد المتابعة؟", 409, code="duplicate", matches=dups)
     photo = save_image(request.files["photo"]) if request.files.get("photo") else None
+    wc = consent_values(None, consent, u)
+    token, ts = secrets.token_urlsafe(9), now_iso()
     try:
-        with tx() as d:
-            d.lock("member_no")  # يسلسل توليد رقم العضوية بين نسخ الخادم المتعددة (PostgreSQL)
-            last = d.execute("SELECT MAX(member_no) FROM members").fetchone()[0]
-            no = (last + 1) if last else FIRST_MEMBER_NO
-            token = secrets.token_urlsafe(9)
-            wc = consent_values(None, consent, u)
-            cur = d.execute(
-                "INSERT INTO members(member_no, qr_token, full_name, name_norm, region, age, photo, line_id, created_at, created_by, updated_at, updated_by, "
-                "phone, wa_consent, wa_consent_at, wa_consent_by, wa_withdrawn_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (no, token, full_name, nn, region, age, photo, line_id, now_iso(), u["id"], now_iso(), u["id"], phone, *wc))
-            audit("member.create", "member", cur.lastrowid,
-                  {"member_no": no, "full_name": full_name, "line_id": line_id, "forced_duplicate": bool(dups), "wa_consent": consent})
+        for attempt in range(8):
+            try:
+                with tx() as d:
+                    # رقم العضوية يُحسب داخل INSERT نفسه (بدل قفل + استعلام MAX = رحلتان إضافيتان إلى القاعدة)؛ والتزامن يحميه القيد UNIQUE مع إعادة المحاولة
+                    row = d.execute(
+                        "INSERT INTO members(member_no, qr_token, full_name, name_norm, region, age, photo, line_id, created_at, created_by, updated_at, updated_by, "
+                        "phone, wa_consent, wa_consent_at, wa_consent_by, wa_withdrawn_at) "
+                        "SELECT COALESCE(MAX(member_no) + 1, ?), ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? FROM members RETURNING id, member_no",
+                        (FIRST_MEMBER_NO, token, full_name, nn, region, age, photo, line_id, ts, u["id"], ts, u["id"], phone, *wc)).fetchone()
+                    mid, no = row["id"], row["member_no"]
+                    audit("member.create", "member", mid,
+                          {"member_no": no, "full_name": full_name, "line_id": line_id, "forced_duplicate": bool(dups), "wa_consent": consent})
+                break
+            except DB.IntegrityError as e:
+                if "member_no" in str(e) and attempt < 7:   # سباق على الرقم نفسه مع طلب آخر: نعيد الحساب
+                    continue
+                raise
     except DB.IntegrityError as e:
         remove_file(photo)
         if "phone" in str(e):
@@ -1174,7 +1191,10 @@ def api_member_create():
     except Exception:
         remove_file(photo)
         raise
-    return jsonify({"ok": True, "member": member_dict(get_member(cur.lastrowid))}), 201
+    ln_name, sup = g.line_info
+    return jsonify({"ok": True, "member": member_dict({
+        "id": mid, "member_no": no, "full_name": full_name, "region": region, "age": age, "line_id": line_id, "line_name": ln_name, "supervisor_name": sup,
+        "photo": photo, "updated_at": ts, "active": 1, "created_at": ts, "phone": phone, "wa_consent": wc[0], "wa_consent_at": wc[1], "wa_withdrawn_at": wc[3]})}), 201
 
 
 @app.put("/api/members/<int:mid>")
@@ -1547,17 +1567,17 @@ def api_stats():
             {'' if u['role'] == 'abbot' else 'WHERE l.supervisor_id = ' + str(int(u['id']))}
             GROUP BY l.id, l.name, l.region, su.full_name ORDER BY l.name""")]
     per_event = []
+    pres = {r["event_id"]: r["n"] for r in d.execute(   # حضور كل المناسبات باستعلام واحد (كان استعلاماً لكل مناسبة)
+        f"SELECT a.event_id, COUNT(*) AS n FROM attendance a JOIN members m ON m.id = a.member_id WHERE m.active = 1 AND {sc} GROUP BY a.event_id", params)}
     for e in d.execute("SELECT * FROM events ORDER BY id"):
-        present = d.execute(
-            f"SELECT COUNT(*) FROM attendance a JOIN members m ON m.id = a.member_id WHERE a.event_id = ? AND m.active = 1 AND {sc}",
-            [e["id"], *params]).fetchone()[0]
+        present = pres.get(e["id"], 0)
         per_event.append({"id": e["id"], "name": e["name"], "event_date": e["event_date"], "is_open": bool(e["is_open"]),
                           "present": present, "absent": max(0, members_total - present),
                           "rate": round(100.0 * present / members_total, 1) if members_total else 0})
     out = {"members_total": members_total, "per_line": per_line, "per_event": per_event, "scope": u["role"]}
     if u["role"] == "abbot":
-        out["supervisors_total"] = d.execute("SELECT COUNT(*) FROM users WHERE role = 'line_supervisor' AND active = 1").fetchone()[0]
-        out["lines_total"] = d.execute("SELECT COUNT(*) FROM lines").fetchone()[0]
+        r = d.execute("SELECT (SELECT COUNT(*) FROM users WHERE role = 'line_supervisor' AND active = 1) AS s, (SELECT COUNT(*) FROM lines) AS l").fetchone()
+        out["supervisors_total"], out["lines_total"] = r["s"], r["l"]
     return jsonify(out)
 
 
@@ -1660,11 +1680,12 @@ def api_report_summary():
 
 # ------------------------------------------------------------------ التصدير
 GOLD_HEX = "B5882A"
-_thin = Side(style="thin", color="E0D3AA")
-
 
 def _xlsx(sheets, filename):
     """sheets: قائمة (اسم الورقة، عناوين الأعمدة، الصفوف، أسطر علوية)."""
+    import openpyxl   # استيراد متأخر: ~٩٠ms من إقلاع الدالة على Vercel لا يحتاجها إلا التصدير
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    _thin = Side(style="thin", color="E0D3AA")
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
     for name, headers, rows, top in sheets:

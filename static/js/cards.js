@@ -16,8 +16,8 @@
     <div class="hd"><img src="${esc(logo)}" alt=""><div><b>${CARD_TITLE}</b><small>بطاقة عضوية</small></div></div>
     <div class="bd">
       ${c.has_photo ? `<img class="ph" src="${esc(App.memberPhoto(c))}" alt="">` : `<div class="ph">${esc(App.initials(c.full_name))}</div>`}
-      <div class="info"><div class="nm">${esc(c.full_name)}</div>
-        <div class="kv"><i>المنطقة:</i> ${esc(c.region)}</div><div class="kv"><i>الخط:</i> ${esc(c.line_name)}</div>
+      <div class="info"><div class="nm${String(c.full_name).length > 20 ? " lg" : ""}">${esc(c.full_name)}</div>
+        <div class="kv"><i>المنطقة:</i> ${esc(c.region)}</div><div class="kv ln${String(c.line_name || "").length > 14 ? " lg" : ""}"><i>الخط:</i> <b>${esc(c.line_name)}</b></div>
         <div class="nobox"><span>رقم العضوية</span><b>${esc(c.member_no)}</b></div>
         <div class="motto">${CARD_MOTTO}</div></div>
       <div class="qr">${qrSvg(c.qr)}</div></div>

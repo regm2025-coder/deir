@@ -8,6 +8,10 @@
   App.route("/members", async (view, q) => {
     App.setTitle("الأعضاء");
     const u = App.state.user, ab = u.role !== "line_supervisor", cn = (a) => u.role === "line_supervisor" || App.can("members", a);
+    // طلب قائمة الأعضاء يبدأ فوراً بالتوازي مع الخطوط والمناطق (كان ينتظرهما ثم يطلب القائمة: رحلة إضافية كاملة قبل ظهور أي عضو)
+    const p0 = new URLSearchParams({ line_id: q.line_id || "", status: "active", page: 1, per: 25, no_phone: q.no_phone === "1" ? "1" : "" });
+    for (const [k, v] of [...p0]) if (!v) p0.delete(k);
+    let firstReq = api("/members?" + p0).catch(() => null);
     const [lines, { regions }] = await Promise.all([App.lines(), api("/regions")]);
     const f = { q: "", line_id: q.line_id || "", region: "", status: "active", page: 1, per: 25, no_phone: q.no_phone === "1" ? "1" : "" };
     const selected = new Set();
@@ -29,7 +33,9 @@
     async function load() {
       const p = new URLSearchParams({ q: f.q, line_id: f.line_id, region: f.region, status: f.status, page: f.page, per: f.per, no_phone: f.no_phone });
       for (const [k, v] of [...p]) if (!v) p.delete(k);
-      const r = await api("/members?" + p); items = r.items; total = r.total; missing = r.missing_phone || 0; draw();
+      let r = null; if (firstReq) { r = await firstReq; firstReq = null; }
+      if (!r) r = await api("/members?" + p);
+      items = r.items; total = r.total; missing = r.missing_phone || 0; draw();
     }
     function draw() {
       const pages = Math.max(1, Math.ceil(total / f.per));
@@ -66,7 +72,7 @@
     await load();
     if (q.add) formModal(null);
 
-    async function reload() { const r = await api("/regions"); const sr = $("#sr"); if (sr) { const cur = f.region; sr.innerHTML = '<option value="">كل المناطق</option>' + r.regions.map((x) => `<option ${x === cur ? "selected" : ""}>${App.esc(x)}</option>`).join(""); } await load(); }
+    async function reload() { const rp = api("/regions"), lp = load(); const r = await rp; const sr = $("#sr"); if (sr) { const cur = f.region; sr.innerHTML = '<option value="">كل المناطق</option>' + r.regions.map((x) => `<option ${x === cur ? "selected" : ""}>${App.esc(x)}</option>`).join(""); } await lp; }
 
     // ---------- نموذج الإضافة/التعديل
     function formModal(m) {
@@ -91,7 +97,7 @@
             <span class="hint">اختياري تماماً وليس شرطاً للتسجيل، ويمكن تغييره لاحقاً. لا يُرسَل أي تنبيه لمن لم يوافق.${edit && m.wa_consent_at ? " موافقته مسجّلة في " + App.fmtTime(m.wa_consent_at) + "." : ""}${edit && m.wa_withdrawn_at ? " سُحبت موافقته في " + App.fmtTime(m.wa_withdrawn_at) + "." : ""}</span></div>
           <div class="full">${App.photoPickerHtml("الصورة الشخصية")}</div>
           <div class="full"><div id="msg" class="alert err" hidden></div></div></form>`,
-        foot: html`<button class="btn" id="save">${edit ? "حفظ التعديلات" : "تسجيل العضو"}</button><button class="btn ghost" data-close>إلغاء</button>${!edit ? html`<span class="hint">تُحفظ المسودة تلقائياً على هذا الجهاز</span>` : ""}`,
+        foot: html`<button class="btn" id="save" data-busy="جارٍ الحفظ…">${edit ? "حفظ التعديلات" : "تسجيل العضو"}</button><button class="btn ghost" data-close>إلغاء</button>${!edit ? html`<span class="hint">تُحفظ المسودة تلقائياً على هذا الجهاز</span>` : ""}`,
       });
       const form = $("#mf", mod.el), getPhoto = App.photoPicker(form, { currentUrl: edit ? App.memberPhoto(m) : null });
       if (ab) $("#ml", mod.el).onchange = (e) => ($("#msup", mod.el).value = supOf(e.target.value));
@@ -106,9 +112,13 @@
         if (force) out.append("force", "1");
         const ph = getPhoto(); if (ph) out.append("photo", ph, "photo.jpg");
         try {
-          await api(edit ? "/members/" + m.id : "/members", { method: edit ? "PUT" : "POST", form: out });
+          const r = await api(edit ? "/members/" + m.id : "/members", { method: edit ? "PUT" : "POST", form: out });
           if (!edit) localStorage.removeItem(DRAFT);
-          mod.close(); toast(edit ? "تم حفظ التعديلات" : "تم تسجيل العضو وإنشاء رقم العضوية"); await reload();
+          mod.close();
+          // النجاح يُعلَن فقط بعد تأكيد الخادم؛ أما إن حُفظ على الجهاز بانتظار الاتصال فنقولها صراحةً
+          if (r && r.queued) toast("حُفظ على هذا الجهاز وسيُرسَل تلقائياً عند عودة الاتصال", "warn", 5000);
+          else toast(edit ? "تم حفظ التعديلات" : "تم تسجيل العضو وإنشاء رقم العضوية");
+          reload();   // تحديث القائمة في الخلفية: لا ينتظره المستخدم بعد تأكيد الحفظ
         } catch (err) {
           if (err.data && err.data.code === "duplicate") {
             const list = err.data.matches.map((x) => (x.full_name ? `${x.full_name} — رقم ${x.member_no} — ${x.line_name}` : `يوجد اسم مطابق في ${x.line_name}`));

@@ -20,7 +20,7 @@ def poll(fn, t=20):
         time.sleep(0.25)
     return False
 def idb_count(page, store):
-    return page.evaluate("""(s) => new Promise(r => { const o = indexedDB.open('deir_data'); o.onsuccess = () => { try { const t = o.result.transaction(s).objectStore(s).count(); t.onsuccess = () => r(t.result); } catch (e) { r(-1); } }; o.onerror = () => r(-1); })""", store)
+    return page.evaluate("""(s) => new Promise(r => { const o = indexedDB.open('deir_data'); o.onupgradeneeded = () => { o.transaction.abort(); r(0); };   /* لا نُنشئ القاعدة بأنفسنا: قاعدة فارغة من الاختبار تُفسد فتح التطبيق لها */ o.onsuccess = () => { try { const t = o.result.transaction(s).objectStore(s).count(); t.onsuccess = () => r(t.result); } catch (e) { r(-1); } }; o.onerror = () => r(-1); })""", store)
 
 # وسيط TCP: عند التفعيل يبتلع كل شيء (لا ردّ ولا إغلاق) كشبكة ميتة
 async def pipe(r, w, direction):

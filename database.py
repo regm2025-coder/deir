@@ -7,6 +7,8 @@
 import os
 import re
 import sqlite3
+import threading
+import time
 from pathlib import Path
 
 URL = os.environ.get("DATABASE_URL", "").strip()
@@ -168,17 +170,62 @@ def _load_driver():
 
 class _PgConn:
     backend = "postgres"
+    # إعادة استخدام الاتصال داخل نفس العملية/الخيط: فتح اتصال جديد بـ Neon (TCP + TLS + مصادقة) يكلّف عدة رحلات شبكة في كل طلب.
+    # نمثّل «طلب» جديداً بكائن _PgConn جديد، لكن الاتصال الفعلي self.c يُعاد استخدامه ما دام سليماً ويُعاد فتحه تلقائياً عند انقطاعه.
+    MAX_IDLE = float(os.environ.get("DEIR_DB_MAX_IDLE", "240"))   # أطول خمول (ثوانٍ) قبل فتح اتصال جديد بدل الاعتماد على اتصال ربما أغلقه Neon
+    _pool, _lock, POOL_MAX = [], threading.Lock(), int(os.environ.get("DEIR_DB_POOL", "4"))
 
-    def __init__(self, url):
+    def __init__(self, url, reuse=True):
         name, drv = _load_driver()
-        self._drv = drv
+        self._drv, self._url, self._tx, self.reuse = drv, url, False, reuse
+        self.c = None
+        while reuse and self.c is None:
+            with _PgConn._lock:
+                slot = _PgConn._pool.pop() if _PgConn._pool else None
+            if slot is None:
+                break
+            if slot["url"] == url and not getattr(slot["c"], "closed", False) and time.monotonic() - slot["used"] < self.MAX_IDLE:
+                self.c = slot["c"]
+            else:
+                self._drop(slot["c"])
+        if self.c is None:
+            self.c = self._open()
+
+    @staticmethod
+    def _drop(c):
+        try:
+            c.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _open(self):
+        name, drv = self._drv_name(), self._drv
         try:
             if name == "psycopg":
-                self.c = drv.connect(url, autocommit=True, prepare_threshold=None, connect_timeout=15)
-            else:
-                self.c = drv.connect(url)
+                return drv.connect(self._url, autocommit=True, prepare_threshold=None, connect_timeout=15)
+            return drv.connect(self._url)
         except drv.Error as e:
             raise DatabaseError("تعذّر الاتصال بقاعدة البيانات: " + str(e).strip()[:200]) from None
+
+    def _drv_name(self):
+        return _load_driver()[0]
+
+    def _conn_lost(self, e):
+        if getattr(self.c, "closed", False) or getattr(self.c, "broken", False):
+            return True
+        for n in ("OperationalError", "InterfaceError"):
+            t = getattr(self._drv, n, None)
+            if t and isinstance(e, t) and not getattr(e, "sqlstate", None):
+                return True
+        st = getattr(e, "sqlstate", "") or ""
+        if st.startswith("08") or st in ("57P01", "57P02", "57P03"):
+            return True
+        m = str(e).lower()
+        return any(x in m for x in ("server closed the connection", "terminating connection", "no connection to the server", "connection not open", "connection already closed", "connection is closed"))
+
+    def _reconnect(self):
+        self._drop(self.c)
+        self.c = self._open()
 
     def execute(self, sql, params=()):
         has_params = bool(params)
@@ -187,13 +234,19 @@ class _PgConn:
         returning = bool(m and m.group(1).lower() in _ID_TABLES and "returning" not in q.lower())
         if returning:
             q = q.rstrip().rstrip(";") + " RETURNING id"
-        try:
-            cur = self.c.execute(q, tuple(params) if has_params else None)
-            names = [c.name for c in cur.description] if cur.description else []
-            rows = [Row(names, r) for r in cur.fetchall()] if names else []
-            rowcount = cur.rowcount
-        except self._drv.Error as e:
-            raise _wrap_error(e) from None
+        for attempt in (0, 1):
+            try:
+                cur = self.c.execute(q, tuple(params) if has_params else None)
+                names = [c.name for c in cur.description] if cur.description else []
+                rows = [Row(names, r) for r in cur.fetchall()] if names else []
+                rowcount = cur.rowcount
+                break
+            except self._drv.Error as e:
+                # اتصال مُعاد استخدامه أغلقه الخادم (Neon يوقف الحوسبة عند الخمول): نعيد الفتح مرة، وفقط خارج معاملة مفتوحة حتى لا يُنفَّذ نصفها
+                if attempt == 0 and not self._tx and self._conn_lost(e):
+                    self._reconnect()
+                    continue
+                raise _wrap_error(e) from None
         last = rows[0]["id"] if returning and rows else None
         return _PgCursor([] if returning else rows, rowcount, last)
 
@@ -205,22 +258,43 @@ class _PgConn:
 
     def begin(self):
         self.execute("BEGIN")
+        self._tx = True
 
     def commit(self):
-        self.execute("COMMIT")
+        try:
+            self.execute("COMMIT")
+        finally:
+            self._tx = False
 
     def rollback(self):
-        self.execute("ROLLBACK")
+        try:
+            self.execute("ROLLBACK")
+        finally:
+            self._tx = False
 
     def lock(self, key):
         """قفل استشاري على مستوى المعاملة (آمن مع Neon pooler). يُحرَّر عند COMMIT/ROLLBACK."""
         self.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (str(key),))
 
     def close(self):
-        try:
-            self.c.close()
-        except Exception:  # noqa: BLE001
-            pass
+        """نهاية الطلب: يعود الاتصال السليم إلى المجمّع ليستعمله الطلب التالي (دون معاملة مفتوحة)، وما زاد عن الحد يُغلق."""
+        c, self.c = self.c, None
+        if c is None:
+            return
+        if self.reuse and not getattr(c, "closed", False):
+            ok = True
+            if self._tx:
+                try:
+                    c.execute("ROLLBACK")
+                except Exception:  # noqa: BLE001
+                    ok = False
+                self._tx = False
+            if ok:
+                with _PgConn._lock:
+                    if len(_PgConn._pool) < _PgConn.POOL_MAX:
+                        _PgConn._pool.append({"c": c, "url": self._url, "used": time.monotonic()})
+                        return
+        self._drop(c)
 
 
 # ---------------------------------------------------------------- الواجهة العامة

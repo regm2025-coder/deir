@@ -21,7 +21,7 @@ def poll(fn, t=20):
 def db(q, *a):
     con = sqlite3.connect(DATA + "/deir.db"); r = con.execute(q, a).fetchall(); con.close(); return r
 def idb_count(page, store):
-    return page.evaluate("""(s) => new Promise(r => { const o = indexedDB.open('deir_data'); o.onsuccess = () => { try { const t = o.result.transaction(s).objectStore(s).count(); t.onsuccess = () => r(t.result); } catch (e) { r(-1); } }; o.onerror = () => r(-1); })""", store)
+    return page.evaluate("""(s) => new Promise(r => { const o = indexedDB.open('deir_data'); o.onupgradeneeded = () => { o.transaction.abort(); r(0); };   /* لا نُنشئ القاعدة بأنفسنا: قاعدة فارغة من الاختبار تُفسد فتح التطبيق لها */ o.onsuccess = () => { try { const t = o.result.transaction(s).objectStore(s).count(); t.onsuccess = () => r(t.result); } catch (e) { r(-1); } }; o.onerror = () => r(-1); })""", store)
 try:
     for _ in range(50):
         try:
@@ -33,7 +33,7 @@ try:
         pg.goto(BASE); pg.wait_for_selector("input[name=username]")
         pg.fill("input[name=username]", "abbot"); pg.fill("input[name=password]", "Abbot#Pass1"); pg.click("button[type=submit]"); pg.wait_for_selector(".app")
         check("local copy saved after online login (members+cards encrypted)", poll(lambda: idb_count(pg, "cache") >= 8), idb_count(pg, "cache"))
-        raw = pg.evaluate("""() => new Promise(r => { const o = indexedDB.open('deir_data'); o.onsuccess = () => { const q = o.result.transaction('cache').objectStore('cache').getAll(); q.onsuccess = () => r(JSON.stringify(q.result.map(x => Object.keys(x)))); }; })""")
+        raw = pg.evaluate("""() => new Promise(r => { const o = indexedDB.open('deir_data'); o.onupgradeneeded = () => { o.transaction.abort(); r(0); };   /* لا نُنشئ القاعدة بأنفسنا: قاعدة فارغة من الاختبار تُفسد فتح التطبيق لها */ o.onsuccess = () => { const q = o.result.transaction('cache').objectStore('cache').getAll(); q.onsuccess = () => r(JSON.stringify(q.result.map(x => Object.keys(x)))); }; })""")
         check("cache entries are ciphertext only", '"ct"' in raw and "full_name" not in raw)
         time.sleep(1.5); pg.reload(); pg.wait_for_selector(".app"); time.sleep(2)
         # ---- انقطاع

@@ -103,10 +103,22 @@
     await wrap((await store("rosters", "readwrite")).put({ uid: user.id, events: b.events, members: b.members, saved_at: Date.now() }));
   }
 
+  // تحديث حزمة المسح والنسخة المحلية بعد أن يرى المستخدم صفحته: مؤجَّل، ولا يُكرَّر إن كانت النسخة حديثة (الوقت محفوظ على الجهاز)
+  const BUNDLE_TTL = 10 * 60e3;
+  function bgRefresh(user, force) {
+    setTimeout(async () => {
+      try {
+        const at = (await kvGet("bundle_at:" + user.id)) || 0;
+        if (force || Date.now() - at > BUNDLE_TTL) { await refreshBundle(user); await kvSet("bundle_at:" + user.id, Date.now()); }
+      } catch { /* اختياري */ }
+      App.data && App.data.prefetch(force);
+    }, force ? 1500 : 3500);
+  }
+
   // بعد دخول ناجح عبر الإنترنت
   off.afterLogin = async (user, pw) => {
     if (!off.supported || !user) return;
-    try { await saveProfile(user, pw); await refreshBundle(user).catch(() => {}); App.data && App.data.prefetch(true); } catch (e) { console.warn("offline profile not saved:", e && e.message); /* اختياري: لا يعطّل الدخول */ }
+    try { await saveProfile(user, pw); bgRefresh(user, true); } catch (e) { console.warn("offline profile not saved:", e && e.message); /* اختياري: لا يعطّل الدخول */ }
     fire();
   };
   // عند فتح التطبيق بجلسة سارية عبر الإنترنت
@@ -122,8 +134,8 @@
         App.state.noOfflineProfile = !has;
         if (!has && !off._warned) { off._warned = true; toast("لتفعيل الدخول دون إنترنت على هذا الجهاز: سجّل الخروج ثم الدخول مرة واحدة وأنت متصل", "warn", 9000); }
       } catch { /* */ }
-      try { await touchProfile(u); await refreshBundle(u).catch(() => {}); } catch { /* */ }
-      App.data && App.data.prefetch();
+      try { await touchProfile(u); } catch { /* */ }
+      bgRefresh(u, false);   // في الخلفية وبعد عرض الصفحة الأولى: لا يؤخّر فتح التطبيق (كان ينتظر /offline/bundle ثم ~٣٠ طلباً)
     }
   };
   off.updatePassword = async (pw) => {

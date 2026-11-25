@@ -111,7 +111,8 @@
   // يشغّل دالة غير متزامنة على زر مع تعطيله وإظهار الأخطاء
   App.busy = async (btn, fn) => {
     const old = btn ? btn.innerHTML : "";
-    if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner" style="width:18px;height:18px;border-width:2px"></span>'; }
+    if (btn && btn.disabled) return undefined;   // ضغطة مكررة أثناء تنفيذ سابق: تُتجاهل فلا يتكرر طلب الحفظ
+    if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner" style="width:18px;height:18px;border-width:2px"></span>' + (btn.dataset.busy ? " " + btn.dataset.busy : ""); }
     try { return await fn(); }
     catch (e) { if (!(e instanceof ApiError) || e.status !== 401) App.toast(e.message || "حدث خطأ", "err", 5000); return undefined; }
     finally { if (btn) { btn.disabled = false; btn.innerHTML = old; } }

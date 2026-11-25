@@ -111,7 +111,11 @@ class Connection:
             st = _lib.PQresultStatus(res)
             if st not in (COMMAND_OK, TUPLES_OK, EMPTY):
                 f = lambda code: (_lib.PQresultErrorField(res, ord(code)) or b"").decode("utf-8", "replace")  # noqa: E731
-                raise Error(f("M") or "query failed", f("C") or None, f("n") or None)
+                msg = f("M")
+                if not msg:   # لا حقول خطأ من الخادم = غالباً انقطع الاتصال نفسه: نأخذ رسالة libpq (مثل psycopg.OperationalError)
+                    _lib.PQerrorMessage.restype = _c.c_char_p
+                    msg = (_lib.PQerrorMessage(self._p) or b"").decode("utf-8", "replace").strip() or "query failed"
+                raise Error(msg, f("C") or None, f("n") or None)
             if st != TUPLES_OK:
                 tup = _lib.PQcmdTuples(res)
                 return _Cursor([], None, int(tup) if tup else -1)

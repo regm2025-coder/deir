@@ -22,7 +22,7 @@ def poll(fn, t=30):
         time.sleep(.25)
     return False
 def idb_keys(pg):
-    return pg.evaluate("""()=>new Promise(r=>{const o=indexedDB.open('deir_data');o.onsuccess=()=>{const q=o.result.transaction('cache').objectStore('cache').getAllKeys();q.onsuccess=()=>r(q.result)}})""")
+    return pg.evaluate("""()=>new Promise(r=>{const o=indexedDB.open('deir_data');o.onupgradeneeded=()=>{o.transaction.abort();r([])};o.onsuccess=()=>{const q=o.result.transaction('cache').objectStore('cache').getAllKeys();q.onsuccess=()=>r(q.result)}})""")
 try:
     for _ in range(60):
         try:

@@ -376,7 +376,7 @@
           <div class="card"><b>${n("failed")}</b><br><span class="muted small">فشلت</span></div><div class="card"><b>${n("conflict") + (att.review || 0)}</b><br><span class="muted small">تحتاج مراجعة</span></div></div>
         <div class="card" style="margin-top:1rem"><div class="card-head"><h3>العمليات المحلية</h3></div>
         ${ops.length ? ops.map((o) => html`<div class="wa-row"><div class="grow"><b>${o.label || KIND[o.kind]}</b> <span class="muted small">${App.fmtTime(new Date(o.created).toISOString())}</span>
-          <div><span class="badge ${ST[o.status][1]}">${ST[o.status][0]}</span> ${o.error ? html`<span class="small" style="color:var(--danger)">${o.error}</span>` : ""}</div>
+          <div><span class="badge ${(ST[o.status] || ["", ""])[1]}">${(ST[o.status] || [o.status === "discarded" ? "مُلغاة" : String(o.status), ""])[0]}</span> ${o.error ? html`<span class="small" style="color:var(--danger)">${o.error}</span>` : ""}</div>
           ${(o.result && o.result.conflicts || []).map((c) => html`<div class="small">تعارض في «${FL[c.field] || c.field}»: قيمتك المحلية <b>${c.mine}</b> لم تُطبَّق لأن الخادم عُدِّل إلى <b>${c.theirs}</b>. القيمة محفوظة في سجل العمليات للمراجعة.</div>`)}</div>
           <div class="row" style="gap:.35rem">${o.status === "failed" && o.code === "duplicate" ? html`<button class="btn sm" data-force="${o.op_id}">إرسال رغم التشابه</button>` : ""}
             ${o.status === "failed" ? html`<button class="btn sm ghost" data-retry="${o.op_id}">إعادة المحاولة</button>` : ""}

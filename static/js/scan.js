@@ -9,6 +9,7 @@
   App.route("/scan", async (view) => {
     App.setTitle("مسح الحضور");
     const events = await App.events(true);
+    if (!events.length) { App.noEvents(view, "مسح الحضور"); return; }
     const saved = Number(localStorage.getItem(EKEY));
     let eventId = events.find((e) => e.id === saved) ? saved : (events.find((e) => e.is_open) || events[0]).id;
     const recent = [];

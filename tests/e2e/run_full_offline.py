@@ -78,6 +78,7 @@ try:
         # ---- عودة الاتصال: مزامنة تلقائية
         ctx.set_offline(False)
         check("auto-sync after reconnect: one new member, no duplicates", poll(lambda: db("SELECT COUNT(*) FROM members")[0][0] == n0 + 1, 40), db("SELECT COUNT(*) FROM members")[0][0])
+        poll(lambda: db("SELECT age FROM members WHERE id=?", mid0[0])[0][0] == 16, 40)   # العمليات تُرسَل بالتتابع: التعديل بعد الإضافة
         row = db("SELECT region, age FROM members WHERE id=?", mid0[0])[0]
         check("conflict: server value kept for region, my non-conflicting age applied", row[0] == "من جهاز آخر" and row[1] == 16, row)
         check("offline-added member synced with normalized phone + consent time", db("SELECT phone, wa_consent, wa_consent_at FROM members WHERE full_name = 'سمعان بولس إسحق'")[0][0] == "967771987654" and db("SELECT wa_consent_at FROM members WHERE full_name = 'سمعان بولس إسحق'")[0][0] is not None)

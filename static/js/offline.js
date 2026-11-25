@@ -100,7 +100,7 @@
   async function refreshBundle(user) {
     const b = await api("/offline/bundle");
     await noteServerTime(b.server_time_ms);
-    await wrap((await store("rosters", "readwrite")).put({ uid: user.id, events: b.events, members: b.members, saved_at: Date.now() }));
+    await wrap((await store("rosters", "readwrite")).put({ uid: user.id, events: Array.isArray(b.events) ? b.events : [], members: Array.isArray(b.members) ? b.members : [], saved_at: Date.now() }));
   }
 
   // تحديث حزمة المسح والنسخة المحلية بعد أن يرى المستخدم صفحته: مؤجَّل، ولا يُكرَّر إن كانت النسخة حديثة (الوقت محفوظ على الجهاز)
@@ -109,7 +109,8 @@
     setTimeout(async () => {
       try {
         const at = (await kvGet("bundle_at:" + user.id)) || 0;
-        if (force || Date.now() - at > BUNDLE_TTL) { await refreshBundle(user); await kvSet("bundle_at:" + user.id, Date.now()); }
+        const ros = await rosterOf(user.id).catch(() => null), broken = !ros || !Array.isArray(ros.events);   // حزمة ناقصة/بصيغة قديمة: تُجدَّد فوراً
+        if (force || broken || Date.now() - at > BUNDLE_TTL) { await refreshBundle(user); await kvSet("bundle_at:" + user.id, Date.now()); }
       } catch { /* اختياري */ }
       App.data && App.data.prefetch(force);
     }, force ? 1500 : 3500);
@@ -181,12 +182,19 @@
   const rosterOf = async (uid) => (await wrap((await store("rosters")).get(uid))) || null;
   const origEvents = App.events;
   App.events = async (force = false) => {
-    if (App.state.offline) { const r = await rosterOf(App.state.user.id); App.state.events = r ? r.events : []; return App.state.events; }
+    // مصدر المناسبات دون إنترنت: حزمة المسح المحلية إن كانت سليمة (مصفوفة غير فارغة)، وإلا النسخة المحلية لقائمة المناسبات. لا نُرجع undefined أبداً.
+    // (السبب الجذري لـ «reading '0'»: حزمة محفوظة بصيغة قديمة بلا events كانت تُرجَع كما هي فتنهار التقارير والمسح)
+    const fromRoster = async () => { const r = await rosterOf(App.state.user.id).catch(() => null); return r && Array.isArray(r.events) && r.events.length ? r.events : null; };
+    if (App.state.offline) {
+      let ev = await fromRoster();
+      if (!ev) { try { ev = (await App.api("/events")).events; } catch { ev = null; } }
+      App.state.events = Array.isArray(ev) ? ev : []; return App.state.events;
+    }
     try { return await origEvents(force); }
     catch (e) {
       if (!e.network || !App.state.user) throw e;
-      const r = await rosterOf(App.state.user.id);
-      if (r && r.events.length) { App.state.events = r.events; return r.events; }
+      const ev = await fromRoster();
+      if (ev) { App.state.events = ev; return ev; }
       throw e;
     }
   };
@@ -365,7 +373,7 @@
       <ul class="oplist">${list.map((x) => `<li class="op ${x.status}"><div><b>${esc(x.name || "عضو رقم " + x.member_no)}</b>
         <div class="small muted">${esc(x.event_name)} · رقم ${x.member_no} · ${esc(App.fmtTime(new Date(x.ts).toISOString()))}</div>
         ${x.msg ? `<div class="small">${esc(x.msg)}</div>` : ""}</div>
-        <div class="opr"><span class="badge ${LBL[x.status][1]}">${LBL[x.status][0]}</span>${x.status !== "pending" ? `<button class="btn sm ghost" data-dismiss="${esc(x.op_id)}">تم الاطلاع</button>` : ""}</div></li>`).join("")}</ul>`;
+        <div class="opr"><span class="badge ${(LBL[x.status] || ["", ""])[1]}">${(LBL[x.status] || [x.status, ""])[0]}</span>${x.status !== "pending" ? `<button class="btn sm ghost" data-dismiss="${esc(x.op_id)}">تم الاطلاع</button>` : ""}</div></li>`).join("")}</ul>`;
     const s = el.querySelector("[data-sync]"); if (s) s.onclick = () => App.busy(s, () => off.sync());
     el.querySelectorAll("[data-dismiss]").forEach((b) => (b.onclick = () => off.dismiss(b.dataset.dismiss)));
   };

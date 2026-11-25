@@ -319,9 +319,16 @@
     return s;
   };
   App.events = async (force = false) => {
-    if (force || !App.state.events.length) App.state.events = (await App.api("/events")).events;
+    if (force || !App.state.events.length) App.state.events = (await App.api("/events")).events || [];
     return App.state.events;
   };
-  App.lines = async () => (await App.api("/lines")).lines;
+  // لا مناسبات للعرض: إن كان الجهاز دون إنترنت فالسبب أن قائمة المناسبات لم تُحمَّل بعد على الجهاز (لا نعرض بيانات وهمية)
+  App.noEvents = (view, what) => {
+    const off = App.state.offline || navigator.onLine === false;
+    view.innerHTML = html`<div class="empty">${App.icon("calendar")}<p>${off
+      ? `لا توجد مناسبات محفوظة على هذا الجهاز لعرض «${what}». افتح التطبيق مرة واحدة أثناء الاتصال بالإنترنت ثم أعد المحاولة.`
+      : "لا توجد مناسبات بعد. أضِف مناسبة من صفحة «المناسبات» أولاً."}</p></div>`.s;
+  };
+  App.lines = async () => (await App.api("/lines")).lines || [];
   App.setTitle = (t) => { document.title = t ? `${t} — ${App.state.name}` : App.state.name; };
 })();

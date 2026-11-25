@@ -252,6 +252,7 @@
     App.setTitle("التقارير");
     const ab = App.state.user.role !== "line_supervisor";
     const [events, lines] = await Promise.all([App.events(), App.lines()]);
+    if (!events.length) { App.noEvents(view, "التقارير"); return; }   // لا مناسبات (محلياً أو على الخادم): رسالة واضحة بدل الانهيار على events[0]
     let tab = ["event", "line", "summary"].includes(q.tab) ? q.tab : "event";
     let eventId = q.event || events[0].id, lineId = q.line || (ab ? "" : lines[0] && lines[0].id) || (lines[0] && lines[0].id) || "";
     const exp = (base) => html`<a class="btn ghost" href="${base}.xlsx" download>${icon("download")} Excel</a><a class="btn ghost" href="${base}.pdf" download>${icon("download")} PDF</a><button class="btn ghost" id="prt">${icon("print")} طباعة</button>`;

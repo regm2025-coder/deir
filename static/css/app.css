@@ -305,3 +305,12 @@ html,body{overflow-x:hidden}
 .idcard .info:has(.lg) .nobox{margin-top:.8mm;padding:.3mm 1.5mm .4mm}
 .idcard .info:has(.lg) .motto{margin-top:.5mm;font-size:3mm}
 .idcard .info:has(.lg) .nobox b{font-size:4.2mm}
+
+/* زر تثبيت التطبيق في القائمة الجانبية: ذهبي بإطار متقطع ليُلاحَظ دون أن ينافس عناصر التنقل */
+.nav-install{display:flex;align-items:center;gap:.7rem;width:calc(100% - 1.2rem);margin:.4rem .6rem;padding:.65rem .8rem;border:1.5px dashed var(--gold-600);border-radius:11px;background:var(--gold-100);color:var(--gold-700,#7A5B14);font:inherit;font-weight:700;cursor:pointer;text-align:start}
+.nav-install:hover{background:#fff}
+.nav-install[hidden]{display:none}
+.install-steps{list-style:none;margin:.8rem 0;padding:0;display:grid;gap:.6rem}
+.install-steps li{display:flex;gap:.7rem;align-items:flex-start;line-height:1.7}
+.install-steps b.num{flex:none;width:1.7rem;height:1.7rem;border-radius:50%;background:var(--gold-600);color:#fff;display:grid;place-items:center;font-size:.9rem}
+@media print{.nav-install{display:none}}

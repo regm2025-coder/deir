@@ -40,6 +40,7 @@
     menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
     more: '<circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/>',
     logout: '<path d="M10 4H5v16h5M15 8l4 4-4 4M19 12H9"/>',
+    install: '<rect x="7" y="3" width="10" height="18" rx="2"/><path d="M12 8v6M9.5 11.5L12 14l2.5-2.5"/>',
     lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 018 0v3"/>',
     id: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2"/><path d="M6.5 16c.5-1.5 1.5-2 2.5-2s2 .5 2.5 2M14 10h4M14 13h4"/>',
     alert: '<path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/>',
@@ -245,6 +246,7 @@
       <aside class="sidebar no-print" aria-label="القائمة الرئيسية">
         <div class="brand"><img src="${logoUrl()}" alt=""><div><b>${App.state.name}</b><span>نظام الدير</span></div></div>
         <nav class="nav">${nav.map((n) => html`<a href="#${n.path}" data-nav="${n.path}">${App.icon(n.icon)}<span>${n.label}</span></a>`)}</nav>
+        <button type="button" class="nav-install" data-install hidden>${App.icon("install")}<span>تثبيت التطبيق</span></button>
         <div class="userbox">${App.avatar(u.has_photo ? `/api/users/${u.id}/photo` : null, u.full_name, "sm")}
           <div class="who grow"><b>${u.full_name}</b><span>${roleLabel}</span></div>
           <button class="icon-btn" data-act="logout" title="تسجيل الخروج" aria-label="تسجيل الخروج">${App.icon("logout")}</button></div>
@@ -261,6 +263,7 @@
         <a href="#/reports" data-nav="/reports">${App.icon("chart")}<span>التقارير</span></a>
         <button data-act="drawer">${App.icon("more")}<span>المزيد</span></button>
       </nav></div>`.s;
+    window.DeirInstall && window.DeirInstall.refresh();
     const app = $(".app");
     app.addEventListener("click", (e) => {
       const a = e.target.closest("[data-act]");

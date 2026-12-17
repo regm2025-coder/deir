@@ -18,8 +18,11 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-      - name: Build debug APK
-        run: cd sms-relay && gradle assembleDebug
+      - name: Build and run unit tests
+        working-directory: sms-relay
+        run: gradle testDebugUnitTest assembleDebug
+      - name: Verify APK exists
+        run: test -s sms-relay/app/build/outputs/apk/debug/app-debug.apk
       - uses: actions/upload-artifact@v4
         with:
           name: sms-relay-debug-apk

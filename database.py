@@ -15,7 +15,7 @@ URL = os.environ.get("DATABASE_URL", "").strip()
 BACKEND = "postgres" if URL else "sqlite"
 
 # الجداول التي لها عمود id يُعاد بعد INSERT ليعمل cursor.lastrowid كما في SQLite
-_ID_TABLES = {"users", "lines", "members", "events", "attendance", "audit_log", "login_attempts", "attendance_scans", "officials", "org_positions", "wa_announcements", "wa_deliveries"}
+_ID_TABLES = {"users", "lines", "members", "events", "attendance", "audit_log", "login_attempts", "attendance_scans", "officials", "org_positions", "wa_announcements", "wa_deliveries", "sms_devices", "sms_queue", "sms_log"}
 _INSERT_RE = re.compile(r"^\s*INSERT\s+INTO\s+([a-z_]+)", re.I)
 
 # أسماء القيود في PostgreSQL ← المفاتيح التي يبحث عنها app.py في رسالة الخطأ (كما في SQLite)

@@ -224,6 +224,7 @@
     { path: "/supervisors", label: "المشرفون والخطوط", icon: "shield", roles: ["abbot", "official"], perm: [["supervisors", "view"]] },
     { path: "/events", label: "المناسبات", icon: "calendar", roles: ["abbot", "official"], perm: [["events", "view"]] },
     { path: "/whatsapp", label: "تنبيهات واتساب", icon: "chat", perm: [["whatsapp", "view"]] },
+    { path: "/sms", label: "رسائل SMS", icon: "chat", roles: ["abbot"] },
     { path: "/org", label: "الهيكل الإداري", icon: "org", roles: ["abbot", "official"], perm: [["org", "view"]] },
     { path: "/permissions", label: "إدارة الصلاحيات", icon: "key", roles: ["abbot"] },
     { path: "/audit", label: "سجل العمليات", icon: "log", roles: ["abbot"] },

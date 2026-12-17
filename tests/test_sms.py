@@ -1,0 +1,272 @@
+import hashlib, io, os, sys, tempfile, time, unittest
+
+TMP = tempfile.mkdtemp()
+os.environ["DEIR_DATA_DIR"] = TMP
+os.environ["DEIR_BACKUP_EVERY_HOURS"] = "0"
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import app as A  # noqa: E402
+from PIL import Image  # noqa: E402
+
+_PH = [770100000]
+def next_phone():
+    _PH[0] += 1
+    return str(_PH[0])
+
+
+class C:
+    def __init__(self):
+        self.c = A.app.test_client(); self.csrf = self.c.get("/api/session").json["csrf"]
+    def r(self, m, u, **kw): return getattr(self.c, m)(u, headers={"X-CSRF-Token": self.csrf}, **kw)
+    def post(self, u, js=None, **kw): return self.r("post", u, **kw) if "data" in kw else self.r("post", u, json=js if js is not None else {}, **kw)
+    def put(self, u, js): return self.r("put", u, json=js)
+    def get(self, u): return self.c.get(u)
+    def login(self, p, pw):
+        x = self.post("/api/login", {"phone": p, "password": pw}); self.csrf = x.json.get("csrf", self.csrf); return x
+
+
+class Dev:
+    """جهاز: لا جلسة ولا CSRF، رمز Bearer فقط."""
+    def __init__(self, token):
+        self.c = A.app.test_client(); self.t = token
+    def h(self): return {"Authorization": "Bearer " + self.t}
+    def post(self, u, js=None): return self.c.post("/api/sms/device/" + u, json=js if js is not None else {}, headers=self.h())
+    def get(self, u): return self.c.get("/api/sms/device/" + u, headers=self.h())
+
+
+def png():
+    b = io.BytesIO(); Image.new("RGB", (200, 260), (190, 150, 60)).save(b, "PNG"); b.seek(0); return b
+
+
+class T(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        A.init_db()
+        cls.ab = C(); cls.ab.post("/api/setup", {"username": "abbot", "password": "Abbot#Pass1", "full_name": "مشرف الدير"}); cls.ab.login("abbot", "Abbot#Pass1")
+        r = cls.ab.post("/api/supervisors", {"phone": "771600001", "password": "Temp#Pass12", "full_name": "مشرف", "line_name": "خط س", "region": "م"}); assert r.status_code == 201, r.json
+        cls.sup = C(); cls.sup.login("771600001", "Temp#Pass12"); cls.sup.post("/api/password", {"old_password": "Temp#Pass12", "new_password": "New#Pass1234"})
+        cls.con = A.connect()
+
+    def reset_queue(self):
+        self.con.execute("DELETE FROM sms_queue"); self.con.execute("DELETE FROM sms_log")
+
+    def settings(self, **kw):
+        r = self.ab.post("/api/sms/settings", kw); self.assertEqual(r.status_code, 200, r.json); return r
+
+    def status(self): return self.ab.get("/api/sms/status").json
+
+    def enqueue_raw(self, phone, text="نص", kind="manual", key=None, **kw):
+        import secrets
+        qid = self.con.execute("INSERT INTO sms_queue(dedupe_key, kind, phone, body, status, created_at, gateway_id) VALUES (?,?,?,?, 'pending', ?, ?)",
+                               (key or "k:" + secrets.token_hex(6), kind, phone, text, A.now_iso(), "deir-" + secrets.token_hex(8))).lastrowid
+        return qid
+
+    # ---------------------------------------------------------------- ترتيب مهم: الأجهزة ثم الاختبار ثم الجماعي
+    def test_01_device_token_lifecycle_and_storage(self):
+        self.assertEqual(self.ab.post("/api/sms/devices", {"name": ""}).status_code, 400)
+        r = self.ab.post("/api/sms/devices", {"name": "هاتف المكتب"}); self.assertEqual(r.status_code, 201, r.json)
+        tok = r.json["token"]; T.tok, T.did = tok, r.json["id"]
+        self.assertTrue(tok.startswith("dsms_") and len(tok) > 40)
+        row = self.con.execute("SELECT token_hash FROM sms_devices WHERE id = ?", (T.did,)).fetchone()
+        self.assertEqual(row["token_hash"], hashlib.sha256(tok.encode()).hexdigest())      # مُجزَّأ فقط
+        dump = " ".join(str(tuple(x)) for x in self.con.execute("SELECT * FROM sms_devices").fetchall())
+        self.assertNotIn(tok, dump)
+        self.assertNotIn(tok, str(self.status()))                                          # لا يظهر في الواجهة بعد الإنشاء
+        self.assertEqual(Dev(tok).get("ping").status_code, 200)
+        self.assertTrue(self.status()["devices"][0]["online"])
+
+    def test_02_auth_boundaries(self):
+        for h in ({}, {"Authorization": "Bearer "}, {"Authorization": "Bearer wrong-token-wrong-token-wrong"}, {"Authorization": "Basic " + T.tok}):
+            r = A.app.test_client().get("/api/sms/device/ping", headers=h); self.assertEqual(r.status_code, 401, h)
+        r = A.app.test_client().post("/api/sms/device/claim", json={}); self.assertEqual(r.status_code, 401)
+        # الرمز لا يفتح أي نقطة إدارية، وجلسة المشرف لا تعمل كرمز جهاز
+        self.assertEqual(A.app.test_client().get("/api/sms/status", headers={"Authorization": "Bearer " + T.tok}).status_code, 401)
+        self.assertEqual(A.app.test_client().get("/api/members", headers={"Authorization": "Bearer " + T.tok}).status_code, 401)
+        self.assertEqual(self.ab.c.get("/api/sms/device/ping").status_code, 401)
+        # الجهاز لا يحتاج CSRF ولا يضع كوكي جلسة
+        r = A.app.test_client().post("/api/sms/device/claim", json={}, headers={"Authorization": "Bearer " + T.tok}); self.assertEqual(r.status_code, 200)
+        self.assertNotIn("Set-Cookie", r.headers)
+        # بينما بقية الواجهة ما زالت تتطلب CSRF
+        self.assertEqual(self.ab.c.post("/api/sms/settings", json={"enabled": 1}).status_code, 403)
+
+    def test_03_admin_only(self):
+        for m, u in (("get", "/api/sms/status"), ("post", "/api/sms/devices"), ("post", "/api/sms/test"), ("post", "/api/sms/settings"), ("post", "/api/sms/queue/1/retry")):
+            self.assertEqual(getattr(self.sup, "get" if m == "get" else "post")(u).status_code if m == "get" else self.sup.post(u, {}).status_code, 403, u)
+            an = C()   # زائر بجلسة وCSRF صالحين لكن غير مسجَّل
+            self.assertEqual((an.get(u) if m == "get" else an.post(u, {})).status_code, 401, u)
+
+    def test_04_disabled_by_default_and_test_flow_required(self):
+        self.reset_queue()
+        c = self.status()["config"]; self.assertEqual((c["enabled"], c["bulk_enabled"]), (0, 0))
+        self.enqueue_raw("967771111111")
+        r = Dev(T.tok).post("claim"); self.assertTrue(r.json["paused"]); self.assertEqual(r.json["messages"], [])      # متوقف ⇒ لا يخرج شيء
+        self.assertEqual(self.ab.post("/api/sms/test", {"phone": "771234567"}).status_code, 409)                         # الاختبار يتطلب التفعيل
+        self.assertEqual(self.ab.post("/api/sms/settings", {"bulk_enabled": 1}).status_code, 409)                        # الجماعي مرفوض
+        self.settings(enabled=1)
+        self.assertEqual(self.ab.post("/api/sms/settings", {"bulk_enabled": 1}).json.get("code"), "test_required")
+        self.assertEqual(self.ab.post("/api/sms/test", {"phone": "12"}).status_code, 400)
+        self.assertEqual(self.ab.post("/api/sms/test", {"phone": "771234567", "text": "x" * 500}).status_code, 400)
+        self.reset_queue()
+        r = self.ab.post("/api/sms/test", {"phone": "0771234567"}); self.assertEqual(r.status_code, 201, r.json); qid = r.json["id"]
+        row = self.con.execute("SELECT phone, status, kind FROM sms_queue WHERE id = ?", (qid,)).fetchone()
+        self.assertEqual((row["phone"], row["status"], row["kind"]), ("967771234567", "pending", "test"))
+        d = Dev(T.tok); cl = d.post("claim").json
+        self.assertEqual(len(cl["messages"]), 1); m = cl["messages"][0]
+        self.assertEqual((m["to"], m["resume"], m["attempt"]), ("+967771234567", False, 1)); self.assertTrue(m["ref"].startswith("deir-"))
+        # الجماعي ما زال مرفوضاً حتى تُؤكَّد رسالة الاختبار
+        self.assertEqual(self.ab.post("/api/sms/settings", {"bulk_enabled": 1}).status_code, 409)
+        self.assertEqual(d.post("result", {"id": qid, "claim_id": m["claim_id"], "outcome": "sent"}).json["status"], "sent")
+        self.settings(bulk_enabled=1)
+        self.assertEqual(self.status()["config"]["bulk_enabled"], 1)
+        self.settings(enabled=0)                                                    # إيقاف الإرسال يوقف الجماعي أيضاً
+        self.assertEqual(self.status()["config"]["bulk_enabled"], 0)
+        self.settings(enabled=1)
+
+    def test_05_claim_marks_processing_once_and_resumes_own(self):
+        self.reset_queue(); self.settings(enabled=1)
+        a = self.enqueue_raw("967771000001"); b = self.enqueue_raw("967771000002")
+        d = Dev(T.tok)
+        c1 = d.post("claim").json["messages"]; self.assertEqual([m["id"] for m in c1], [a, b])
+        self.assertTrue(all(m["attempt"] == 1 and not m["resume"] for m in c1))
+        st = {r["id"]: r["status"] for r in self.con.execute("SELECT id, status FROM sms_queue").fetchall()}; self.assertEqual(set(st.values()), {"processing"})
+        # ضاع ردّ الشبكة: الطلب التالي يعيد نفس الرسائل بنفس الحجز كـ resume (لا رسالة جديدة ولا حجز ثانٍ)
+        c2 = d.post("claim").json["messages"]
+        self.assertEqual([(m["id"], m["claim_id"], m["resume"], m["attempt"]) for m in c2], [(m["id"], m["claim_id"], True, 1) for m in c1])
+        # جهاز آخر لا يرى المحجوز
+        r = self.ab.post("/api/sms/devices", {"name": "ثانٍ"}); d2 = Dev(r.json["token"])
+        self.assertEqual(d2.post("claim").json["messages"], [])
+        self.assertEqual(d2.post("result", {"id": a, "claim_id": c1[0]["claim_id"], "outcome": "sent"}).status_code, 404)    # ليست له
+        self.ab.post(f"/api/sms/devices/{r.json['id']}/revoke")
+        self.assertEqual(d2.get("ping").status_code, 401)                                                                      # الرمز الملغى مرفوض
+
+    def test_06_result_idempotent_and_state_machine(self):
+        self.reset_queue(); self.settings(enabled=1)
+        q = self.enqueue_raw("967771000003"); d = Dev(T.tok)
+        m = d.post("claim").json["messages"][0]; body = {"id": q, "claim_id": m["claim_id"], "outcome": "sent"}
+        self.assertEqual(d.post("result", {**body, "claim_id": "bad"}).status_code, 409)       # حجز خاطئ
+        self.assertEqual(d.post("result", {**body, "outcome": "boom"}).status_code, 400)
+        self.assertEqual(d.post("result", {"id": "x", "outcome": "sent"}).status_code, 400)
+        self.assertEqual(d.post("result", {**body, "id": 99999999}).status_code, 404)
+        r1 = d.post("result", body); r2 = d.post("result", body)
+        self.assertEqual((r1.status_code, r1.json["status"]), (200, "sent")); self.assertTrue(r2.json["duplicate"])
+        self.assertEqual(d.post("result", {**body, "outcome": "failed"}).status_code, 409)     # لا تراجع عن «sent»
+        self.assertEqual(d.post("result", {**body, "outcome": "retry"}).status_code, 409)
+        row = self.con.execute("SELECT status, sent_ts, error_code FROM sms_queue WHERE id = ?", (q,)).fetchone(); self.assertEqual(row["status"], "sent"); self.assertTrue(row["sent_ts"])
+        self.assertEqual(d.post("claim").json["messages"], [])                                  # المُرسَلة لا تُسحب ثانية
+
+    def test_07_retry_only_when_safe_and_max_attempts(self):
+        self.reset_queue(); self.settings(enabled=1)
+        q = self.enqueue_raw("967771000004"); d = Dev(T.tok)
+        for attempt in (1, 2):
+            m = d.post("claim").json["messages"][0]; self.assertEqual(m["attempt"], attempt)
+            r = d.post("result", {"id": q, "claim_id": m["claim_id"], "outcome": "retry", "error_code": "gateway_down"}); self.assertEqual(r.json["status"], "pending")
+            self.assertEqual(d.post("result", {"id": q, "claim_id": m["claim_id"], "outcome": "retry"}).json["duplicate"], True)
+            self.assertEqual(d.post("claim").json["messages"], [])                              # التراجع الزمني: لا تُسحب فوراً
+            self.con.execute("UPDATE sms_queue SET next_attempt_at = 0 WHERE id = ?", (q,))
+        m = d.post("claim").json["messages"][0]; self.assertEqual(m["attempt"], 3)
+        r = d.post("result", {"id": q, "claim_id": m["claim_id"], "outcome": "retry", "error_code": "gateway_down"}); self.assertEqual(r.json["status"], "failed")
+        row = self.con.execute("SELECT status, error_code, needs_review FROM sms_queue WHERE id = ?", (q,)).fetchone()
+        self.assertEqual((row["status"], row["error_code"], row["needs_review"]), ("failed", "max_attempts", 0))
+
+    def test_08_expired_lease_never_auto_resends(self):
+        self.reset_queue(); self.settings(enabled=1)
+        q = self.enqueue_raw("967771000005"); d = Dev(T.tok)
+        m = d.post("claim").json["messages"][0]
+        self.con.execute("UPDATE sms_queue SET lease_until = 1 WHERE id = ?", (q,))             # انتهت المهلة والنتيجة مجهولة
+        self.assertEqual(d.post("claim").json["messages"], [])                                  # لا إعادة إرسال تلقائية
+        row = self.con.execute("SELECT status, needs_review, error_code FROM sms_queue WHERE id = ?", (q,)).fetchone()
+        self.assertEqual((row["status"], row["needs_review"], row["error_code"]), ("failed", 1, "lease_expired"))
+        # إعادة يدوية: تتطلب تأكيد خطر التكرار صراحةً
+        r = self.ab.post(f"/api/sms/queue/{q}/retry"); self.assertEqual((r.status_code, r.json["code"]), (409, "duplicate_risk"))
+        # الهاتف أبلغ لاحقاً بالحقيقة (وصلت): تُصحَّح الحالة ولا حاجة لإعادة
+        self.assertEqual(d.post("result", {"id": q, "claim_id": m["claim_id"], "outcome": "sent"}).json["status"], "sent")
+        self.assertEqual(self.con.execute("SELECT needs_review FROM sms_queue WHERE id = ?", (q,)).fetchone()["needs_review"], 0)
+        # حالة مجهولة أخرى ثم إعادة مؤكدة ⇒ معرّف بوابة جديد
+        q2 = self.enqueue_raw("967771000006"); m2 = d.post("claim").json["messages"][0]
+        old_ref = m2["ref"]
+        d.post("result", {"id": q2, "claim_id": m2["claim_id"], "outcome": "failed", "error_code": "unknown_outcome"})
+        self.assertEqual(self.con.execute("SELECT needs_review FROM sms_queue WHERE id = ?", (q2,)).fetchone()["needs_review"], 1)
+        self.assertEqual(self.ab.post(f"/api/sms/queue/{q2}/retry", {"confirm_duplicate_risk": True}).status_code, 200)
+        m3 = d.post("claim").json["messages"][0]; self.assertEqual(m3["id"], q2); self.assertNotEqual(m3["ref"], old_ref); self.assertEqual(m3["attempt"], 1)
+
+    def test_09_rate_limits(self):
+        self.reset_queue(); self.settings(enabled=1, hourly_limit=4, daily_limit=6, per_phone_daily=2, batch_max=3)
+        d = Dev(T.tok)
+        ids = [self.enqueue_raw("96777200%04d" % i) for i in range(8)]
+        c1 = d.post("claim").json["messages"]; self.assertEqual(len(c1), 3)                    # حد الدفعة
+        for m in c1: d.post("result", {"id": m["id"], "claim_id": m["claim_id"], "outcome": "sent"})
+        c2 = d.post("claim").json["messages"]; self.assertEqual(len(c2), 1)                    # الحد الساعي 4
+        d.post("result", {"id": c2[0]["id"], "claim_id": c2[0]["claim_id"], "outcome": "sent"})
+        r = d.post("claim").json; self.assertEqual(r["messages"], []); self.assertTrue(r["limited"]); self.assertGreaterEqual(r["poll_after"], 60)
+        self.assertEqual(self.status()["sent_hour"], 4)
+        # حد الرقم الواحد: رقم ثالث لنفس المستلم يُرفض
+        self.reset_queue(); self.settings(hourly_limit=50, daily_limit=100, per_phone_daily=2)
+        for i in range(3): self.enqueue_raw("967773000000")
+        got = d.post("claim").json["messages"]; self.assertEqual(len(got), 2)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE error_code = 'phone_limit'").fetchone()["n"], 1)
+        self.settings(batch_max=5)
+
+    def test_10_dedupe_enqueue_consent_and_bulk_gate(self):
+        self.reset_queue()
+        self.settings(enabled=1)
+        # أعضاء: اثنان موافقان وواحد لا
+        mids = []
+        for i, nm in enumerate(("مينا جرجس سمعان", "بيشوي سمير فهمي", "كيرلس ناجي عادل")):
+            r = self.sup.post("/api/members", data={"full_name": nm, "region": "ح", "age": "15", "phone": next_phone(), "photo": (png(), "a.png")}, content_type="multipart/form-data")
+            self.assertEqual(r.status_code, 201, r.json); mids.append(r.json["member"]["id"])
+        for mid, ph, on in ((mids[0], "0771500111", True), (mids[1], "0771500112", True), (mids[2], "0771500113", False)):
+            self.assertEqual(self.sup.put(f"/api/wa/members/{mid}", {"phone": ph, "consent": on}).status_code, 200)
+        r = self.ab.post("/api/wa/announcements", {"title": "قداس", "event_date": "2026-12-25", "event_time": "07:00", "location": "الكنيسة"}); self.assertEqual(r.status_code, 201, r.json); aid = r.json["id"]
+        # قبل الاختبار والتفعيل: مرفوض
+        r = self.ab.post(f"/api/sms/announcements/{aid}/enqueue", {}); self.assertEqual((r.status_code, r.json["code"]), (409, "bulk_disabled"))
+        self.assertEqual(self.sup.post(f"/api/sms/announcements/{aid}/enqueue", {}).status_code, 403)
+        # اختبار ناجح ثم تفعيل
+        q = self.ab.post("/api/sms/test", {"phone": "771234567"}).json["id"]; d = Dev(T.tok)
+        m = d.post("claim").json["messages"][0]; d.post("result", {"id": q, "claim_id": m["claim_id"], "outcome": "sent"})
+        self.settings(bulk_enabled=1)
+        r = self.ab.post(f"/api/sms/announcements/{aid}/enqueue", {}); self.assertEqual((r.status_code, r.json["queued"]), (201, 2))   # الموافقون فقط
+        r = self.ab.post(f"/api/sms/announcements/{aid}/enqueue", {}); self.assertEqual((r.json["queued"], r.json["duplicates_skipped"]), (0, 2))   # لا تكرار
+        rows = self.con.execute("SELECT phone, body FROM sms_queue WHERE kind = 'announcement' ORDER BY id").fetchall()
+        self.assertEqual(sorted(x["phone"] for x in rows), ["967771500111", "967771500112"])
+        self.assertTrue(any("مينا" in x["body"] for x in rows)); self.assertNotIn("{الاسم}", " ".join(x["body"] for x in rows))
+        # سحب الموافقة بعد الجدولة لا يوقف ما جُدوِل؛ لكن إعادة الجدولة لا تُضيفه (غير مؤهل)
+        self.assertEqual(self.ab.post(f"/api/sms/announcements/{aid}/enqueue", {"text": "ي" * 600}).status_code, 400)
+        # الإعلان لا يتغير وحالة نظام واتساب الحالي سليمة
+        self.assertEqual(self.ab.get(f"/api/wa/announcements/{aid}").status_code, 200)
+
+    def test_11_cancel_and_status_masks_numbers_and_logs_errors(self):
+        self.reset_queue(); self.settings(enabled=1)
+        q = self.enqueue_raw("967771999999", "سري جداً: كلمة سر 12345")
+        self.assertEqual(self.ab.post(f"/api/sms/queue/{q}/cancel").status_code, 200)
+        self.assertEqual(self.ab.post(f"/api/sms/queue/{q}/cancel").status_code, 409)
+        q2 = self.enqueue_raw("967771888888"); d = Dev(T.tok); m = d.post("claim").json["messages"][0]
+        d.post("result", {"id": q2, "claim_id": m["claim_id"], "outcome": "failed", "error_code": "gateway_http_400", "error": "bad"})
+        s = self.status(); blob = str(s)
+        self.assertNotIn("967771888888", blob); self.assertIn("967••••888", blob)                    # الأرقام مقنَّعة
+        self.assertTrue(any(x["event"] == "failed" for x in s["log"]))                              # سجل الأخطاء
+        self.assertNotIn("12345", str(s["log"]))                                                    # لا نصوص الرسائل في السجل
+        r = self.ab.post("/api/sms/queue/%d/retry" % q2); self.assertEqual(r.status_code, 200)       # فشل غير مجهول: إعادة مباشرة
+        for bad in ({"hourly_limit": 0}, {"daily_limit": 999999}, {"hourly_limit": 100, "daily_limit": 10}):
+            self.assertEqual(self.ab.post("/api/sms/settings", bad).status_code, 400, bad)
+
+    def test_12_existing_system_unaffected(self):
+        # تسجيل الدخول والمزامنة والواجهة الحالية كما هي، وطلبات الجهاز لا تفتح جلسة
+        c = C(); self.assertEqual(c.login("abbot", "Abbot#Pass1").status_code, 200)
+        self.assertEqual(c.get("/api/session").status_code, 200)
+        self.assertEqual(c.get("/api/members").status_code, 200)
+        self.assertEqual(self.sup.get("/api/sms/status").status_code, 403)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"], 2)
+
+    def test_13_revoke_stops_device_and_no_secret_in_audit(self):
+        r = self.ab.post("/api/sms/devices", {"name": "مؤقت"}); tok, did = r.json["token"], r.json["id"]
+        self.assertEqual(Dev(tok).post("claim").status_code, 200)
+        self.assertEqual(self.ab.post(f"/api/sms/devices/{did}/revoke").status_code, 200)
+        self.assertEqual(self.ab.post(f"/api/sms/devices/{did}/revoke").status_code, 404)
+        self.assertEqual(Dev(tok).post("claim").status_code, 401)
+        allaudit = str(self.con.execute("SELECT details FROM audit_log").fetchall()) + str([tuple(x) for x in self.con.execute("SELECT * FROM sms_log").fetchall()])
+        self.assertNotIn(tok, allaudit)
+        for i in range(5): self.ab.post("/api/sms/devices", {"name": "د%d" % i})
+        self.assertEqual(self.ab.post("/api/sms/devices", {"name": "زائد"}).status_code, 409)   # حد الأجهزة
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

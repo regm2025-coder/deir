@@ -256,3 +256,58 @@ CREATE TABLE IF NOT EXISTS sync_ops (
   created_at  TEXT NOT NULL,
   PRIMARY KEY (op_id, user_id)
 );
+
+-- ===== طابور رسائل SMS (بوابة على هاتف أندرويد تسحب منه عبر اتصال صادر فقط). إضافة بحتة: لا تمسّ أي جدول قائم =====
+-- الجهاز: رمز مستقل يُخزَّن مُجزَّأً (SHA-256) فقط؛ الرمز الخام يظهر مرة واحدة عند الإنشاء.
+CREATE TABLE IF NOT EXISTS sms_devices (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  name         TEXT NOT NULL,
+  token_hash   TEXT NOT NULL UNIQUE,
+  active       INTEGER NOT NULL DEFAULT 1,
+  created_at   TEXT NOT NULL,
+  created_by   INTEGER REFERENCES users(id),
+  last_seen_at TEXT,
+  last_seen_ts INTEGER,
+  info         TEXT NOT NULL DEFAULT '',
+  revoked_at   TEXT
+);
+-- الحالات: pending → processing → sent | failed. dedupe_key فريد فلا تتكرر الرسالة نفسها عند إعادة الإنشاء.
+CREATE TABLE IF NOT EXISTS sms_queue (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  dedupe_key      TEXT NOT NULL UNIQUE,
+  kind            TEXT NOT NULL DEFAULT 'manual' CHECK (kind IN ('test','manual','announcement')),
+  phone           TEXT NOT NULL,
+  body            TEXT NOT NULL,
+  member_id       INTEGER REFERENCES members(id),
+  announcement_id INTEGER REFERENCES wa_announcements(id),
+  status          TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','processing','sent','failed')),
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  max_attempts    INTEGER NOT NULL DEFAULT 3,
+  device_id       INTEGER REFERENCES sms_devices(id),
+  claim_id        TEXT,
+  lease_until     INTEGER,
+  next_attempt_at INTEGER NOT NULL DEFAULT 0,
+  created_at      TEXT NOT NULL,
+  created_by      INTEGER REFERENCES users(id),
+  sent_at         TEXT,
+  sent_ts         INTEGER,
+  finished_at     TEXT,
+  error_code      TEXT,
+  error_msg       TEXT,
+  needs_review    INTEGER NOT NULL DEFAULT 0,
+  gateway_id      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sms_q_status ON sms_queue(status, next_attempt_at, id);
+CREATE INDEX IF NOT EXISTS idx_sms_q_sent ON sms_queue(sent_ts);
+CREATE INDEX IF NOT EXISTS idx_sms_q_phone ON sms_queue(phone, sent_ts);
+-- سجل الأحداث والأخطاء (لا يحوي نصوص الرسائل ولا الرموز)
+CREATE TABLE IF NOT EXISTS sms_log (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts        TEXT NOT NULL,
+  level     TEXT NOT NULL DEFAULT 'info',
+  event     TEXT NOT NULL,
+  queue_id  INTEGER,
+  device_id INTEGER,
+  detail    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sms_log_ts ON sms_log(id);

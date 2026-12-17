@@ -371,6 +371,8 @@ def audit(action, entity="", entity_id="", details=None, username=None, user_id=
 # ------------------------------------------------------------------ الجلسات والأمان
 @app.before_request
 def _security():
+    if request.path.startswith("/api/sms/device/"):   # نقاط الهاتف: رمز جهاز مستقل (Bearer) لا جلسة ولا كوكيز ولا CSRF
+        return None
     if "csrf" not in session:
         session["csrf"] = secrets.token_urlsafe(24)
     if request.method not in ("GET", "HEAD", "OPTIONS") and request.path.startswith("/api/"):
@@ -2657,6 +2659,11 @@ def api_backup_download():
     with tx():
         audit("backup.download", "backup", path.name, {"photos": len(manifest["photos"])})
     return send_file(path, as_attachment=True, download_name=path.name, mimetype="application/gzip")
+
+
+# ------------------------------------------------------------------ طابور SMS (نقاط جديدة فقط؛ لا تمسّ ما سبق)
+import sms  # noqa: E402
+sms.register(sys.modules[__name__])
 
 
 # ------------------------------------------------------------------ سطر الأوامر

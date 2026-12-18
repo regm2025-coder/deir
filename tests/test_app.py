@@ -49,6 +49,7 @@ def member(c, name, region="الحي الأول", age=15, line_id=None, photo=Tr
 class T(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        A.DB_PATH = __import__("pathlib").Path(tempfile.mkdtemp()) / "deir.db"   # قاعدة خاصة بكل ملف: `unittest discover` يشغّل الجميع في عملية واحدة
         A.init_db()
         cls.abbot = Client()
         assert cls.abbot.get("/api/session").json["setup_needed"]

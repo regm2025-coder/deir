@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS members (
   created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   created_by  INTEGER REFERENCES users(id),
   updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-  updated_by  INTEGER REFERENCES users(id)
+  updated_by  INTEGER REFERENCES users(id),
+  sms_consent INTEGER NOT NULL DEFAULT 0 CHECK (sms_consent IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS idx_members_line   ON members(line_id);
 CREATE INDEX IF NOT EXISTS idx_members_norm   ON members(name_norm);
@@ -55,6 +56,8 @@ CREATE TABLE IF NOT EXISTS events (
   id         INTEGER PRIMARY KEY CHECK (id BETWEEN 1 AND 6),
   name       TEXT NOT NULL UNIQUE,
   event_date TEXT,
+  event_time TEXT NOT NULL DEFAULT '',
+  reminder_message TEXT NOT NULL DEFAULT 'تذكير من لجنة الدير: نذكّركم بموعد [اسم المناسبة] يوم [التاريخ] الساعة [الوقت]. نرجو الالتزام بالحضور في الموعد. نسعد بمشاركتكم.',
   is_open    INTEGER NOT NULL DEFAULT 1 CHECK (is_open IN (0, 1)),
   notes      TEXT NOT NULL DEFAULT '',
   updated_at TEXT,

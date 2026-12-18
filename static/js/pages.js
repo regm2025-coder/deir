@@ -238,11 +238,13 @@
     view.innerHTML = html`<div class="page-head"><div><h1>المناسبات الست</h1><p>المناسبات ثابتة: لا تُضاف ولا تُحذف ولا تتغير أسماؤها. يمكنك تحديد التاريخ وفتح/إغلاق تسجيل الحضور.</p></div></div>
       <div class="events-grid">${events.map((e) => html`<form class="ev" data-id="${e.id}"><h3><span>${icon("lock")} ${e.name}</span><span class="badge gray">${e.id}/6</span></h3>
         <div class="stack" style="margin-top:.8rem"><div class="field"><label>التاريخ</label><input class="input" type="date" name="event_date" value="${e.event_date || ""}"></div>
+        <div class="field"><label>وقت المناسبة</label><input class="input" type="time" name="event_time" value="${e.event_time || ""}"></div>
+        <div class="field full"><label>نص تذكير SMS (قبل المناسبة بـ24 ساعة)</label><textarea class="input" name="reminder_message" rows="3" maxlength="450">${e.reminder_message || "تذكير من لجنة الدير: نذكّركم بموعد [اسم المناسبة] يوم [التاريخ] الساعة [الوقت]. نرجو الالتزام بالحضور في الموعد. نسعد بمشاركتكم."}</textarea><span class="hint">المتغيرات: [اسم المناسبة]، [التاريخ]، [الوقت].</span></div>
         <div class="field"><label>ملاحظات</label><input class="input" name="notes" maxlength="300" value="${e.notes || ""}"></div>
         <label class="switch"><input type="checkbox" name="is_open" ${e.is_open ? "checked" : ""}> تسجيل الحضور مفتوح</label>
         <div class="row"><button class="btn sm" type="submit">${icon("check")} حفظ</button><a class="btn sm ghost" href="#/reports?tab=event&event=${e.id}">الكشف</a></div></div></form>`)}</div>`.s;
     $$("form.ev").forEach((f) => submit(f, async (fd) => {
-      await api("/events/" + f.dataset.id, { method: "PUT", body: { event_date: fd.get("event_date") || "", notes: fieldVal(fd, "notes"), is_open: fd.has("is_open") } });
+      await api("/events/" + f.dataset.id, { method: "PUT", body: { event_date: fd.get("event_date") || "", event_time: fd.get("event_time") || "", reminder_message: fieldVal(fd, "reminder_message"), notes: fieldVal(fd, "notes"), is_open: fd.has("is_open") } });
       await App.events(true); toast("تم حفظ المناسبة");
     }));
   }, { roles: ["abbot", "official"], perm: [["events", "view"]] });

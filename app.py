@@ -999,7 +999,7 @@ def member_dict(r):
         "id": r["id"], "member_no": r["member_no"], "full_name": r["full_name"], "region": r["region"], "age": r["age"],
         "line_id": r["line_id"], "line_name": r["line_name"], "supervisor_name": r["supervisor_name"],
         "has_photo": bool(r["photo"]), "photo_v": r["updated_at"], "active": bool(r["active"]), "created_at": r["created_at"],
-        "phone": r["phone"], "phone_missing": not r["phone"], "wa_consent": bool(r["wa_consent"]),
+        "phone": r["phone"], "phone_missing": not r["phone"], "wa_consent": bool(r["wa_consent"]), "sms_consent": bool(r["sms_consent"]),
         "wa_consent_at": r["wa_consent_at"], "wa_withdrawn_at": r["wa_withdrawn_at"],
     }
 
@@ -1118,7 +1118,11 @@ def parse_member_extra(existing=None):
     consent = bool(existing["wa_consent"]) if c is None and existing else (str(c).lower() in ("1", "true", "on"))
     if consent and not phone:
         raise ApiError("سجّل رقم الجوال قبل تسجيل الموافقة على تنبيهات واتساب")
-    return phone, consent
+    sc = f.get("sms_consent")
+    sms_consent = bool(existing["sms_consent"]) if sc is None and existing else (str(sc).lower() in ("1", "true", "on"))
+    if (consent or sms_consent) and not phone:
+        raise ApiError("سجّل رقم الجوال قبل تفعيل الموافقة على التنبيهات")
+    return phone, consent, sms_consent
 
 
 def phone_taken(phone, exclude_id=None):
@@ -1157,7 +1161,7 @@ def find_duplicates(u, name_norm, exclude_id=None):
 def api_member_create():
     u = current_user()
     full_name, region, age, line_id = parse_member_form(u)
-    phone, consent = parse_member_extra()
+    phone, consent, sms_consent = parse_member_extra()
     phone_taken(phone)
     nn = norm_name(full_name)
     force = request.form.get("force") == "1"
@@ -1174,9 +1178,9 @@ def api_member_create():
                     # رقم العضوية يُحسب داخل INSERT نفسه (بدل قفل + استعلام MAX = رحلتان إضافيتان إلى القاعدة)؛ والتزامن يحميه القيد UNIQUE مع إعادة المحاولة
                     row = d.execute(
                         "INSERT INTO members(member_no, qr_token, full_name, name_norm, region, age, photo, line_id, created_at, created_by, updated_at, updated_by, "
-                        "phone, wa_consent, wa_consent_at, wa_consent_by, wa_withdrawn_at) "
-                        "SELECT COALESCE(MAX(member_no) + 1, ?), ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? FROM members RETURNING id, member_no",
-                        (FIRST_MEMBER_NO, token, full_name, nn, region, age, photo, line_id, ts, u["id"], ts, u["id"], phone, *wc)).fetchone()
+                        "phone, wa_consent, wa_consent_at, wa_consent_by, wa_withdrawn_at, sms_consent) "
+                        "SELECT COALESCE(MAX(member_no) + 1, ?), ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? FROM members RETURNING id, member_no",
+                        (FIRST_MEMBER_NO, token, full_name, nn, region, age, photo, line_id, ts, u["id"], ts, u["id"], phone, *wc, 1 if sms_consent else 0)).fetchone()
                     mid, no = row["id"], row["member_no"]
                     audit("member.create", "member", mid,
                           {"member_no": no, "full_name": full_name, "line_id": line_id, "forced_duplicate": bool(dups), "wa_consent": consent})
@@ -1196,7 +1200,7 @@ def api_member_create():
     ln_name, sup = g.line_info
     return jsonify({"ok": True, "member": member_dict({
         "id": mid, "member_no": no, "full_name": full_name, "region": region, "age": age, "line_id": line_id, "line_name": ln_name, "supervisor_name": sup,
-        "photo": photo, "updated_at": ts, "active": 1, "created_at": ts, "phone": phone, "wa_consent": wc[0], "wa_consent_at": wc[1], "wa_withdrawn_at": wc[3]})}), 201
+        "photo": photo, "updated_at": ts, "active": 1, "created_at": ts, "phone": phone, "wa_consent": wc[0], "wa_consent_at": wc[1], "wa_withdrawn_at": wc[3], "sms_consent": 1 if sms_consent else 0})}), 201
 
 
 @app.put("/api/members/<int:mid>")
@@ -1205,7 +1209,7 @@ def api_member_update(mid):
     u = current_user()
     old = get_member(mid)
     full_name, region, age, line_id = parse_member_form(u, old)
-    phone, consent = parse_member_extra(old)
+    phone, consent, sms_consent = parse_member_extra(old)
     nn = norm_name(full_name)
     if nn != old["name_norm"] and request.form.get("force") != "1":
         dups = find_duplicates(u, nn, mid)
@@ -1220,7 +1224,7 @@ def api_member_update(mid):
     except ValueError:
         base = None
     if isinstance(base, dict):  # تعديل قادم من جهاز كان دون إنترنت: دمج على مستوى الحقل دون فقد أي تعديل
-        mine = {"full_name": full_name, "region": region, "age": age, "line_id": line_id, "phone": phone, "wa_consent": 1 if consent else 0}
+        mine = {"full_name": full_name, "region": region, "age": age, "line_id": line_id, "phone": phone, "wa_consent": 1 if consent else 0, "sms_consent": 1 if sms_consent else 0}
         for k in list(mine):
             if k not in base or mine[k] == base[k]:
                 mine[k] = old[k]            # لم يعدّله هذا الجهاز ⇒ نُبقي القيمة الحالية على الخادم
@@ -1228,9 +1232,9 @@ def api_member_update(mid):
                 conflicts.append({"field": k, "mine": mine[k], "theirs": old[k]})  # عُدّل في مكانين بقيمتين مختلفتين
                 mine[k] = old[k]
         full_name, region, age, line_id = mine["full_name"], mine["region"], mine["age"], mine["line_id"]
-        phone, consent = mine["phone"], bool(mine["wa_consent"])
-        if consent and not phone:
-            consent = False
+        phone, consent, sms_consent = mine["phone"], bool(mine["wa_consent"]), bool(mine["sms_consent"])
+        if not phone:
+            consent = sms_consent = False
         nn = norm_name(full_name)
     if phone != old["phone"]:
         phone_taken(phone, mid)
@@ -1239,13 +1243,17 @@ def api_member_update(mid):
     wc = consent_values(old, consent, u)
     if wc[0] != old["wa_consent"]:
         changes["wa_consent"] = bool(wc[0])
+    if sms_consent != bool(old["sms_consent"]):
+        changes["sms_consent"] = sms_consent
     if new_photo:
         changes["photo"] = "updated"
     try:
         with tx() as d:
             d.execute("UPDATE members SET full_name=?, name_norm=?, region=?, age=?, line_id=?, photo=?, updated_at=?, updated_by=?, "
-                      "phone=?, wa_consent=?, wa_consent_at=?, wa_consent_by=?, wa_withdrawn_at=? WHERE id=?",
-                      (full_name, nn, region, age, line_id, new_photo or photo, now_iso(), u["id"], phone, *wc, mid))
+                      "phone=?, wa_consent=?, wa_consent_at=?, wa_consent_by=?, wa_withdrawn_at=?, sms_consent=? WHERE id=?",
+                      (full_name, nn, region, age, line_id, new_photo or photo, now_iso(), u["id"], phone, *wc, 1 if sms_consent else 0, mid))
+            if not sms_consent and old["sms_consent"]:
+                d.execute("UPDATE sms_queue SET status = 'failed', error_code = 'consent_withdrawn', error_msg = ?, finished_at = ? WHERE member_id = ? AND status = 'pending'", ("سُحبت موافقة SMS", now_iso(), mid))
             if not wc[0] and old["wa_consent"]:   # سُحبت الموافقة: تُلغى التنبيهات المعلّقة فوراً
                 d.execute("UPDATE wa_deliveries SET status = 'skipped', updated_at = ?, updated_by = ? WHERE member_id = ? AND status IN ('pending','opened','failed')",
                           (now_iso(), u["id"], mid))
@@ -1323,7 +1331,7 @@ def api_cards():
 
 # ------------------------------------------------------------------ المناسبات
 def event_dict(r):
-    return {"id": r["id"], "name": r["name"], "event_date": r["event_date"], "is_open": bool(r["is_open"]), "notes": r["notes"]}
+    return {"id": r["id"], "name": r["name"], "event_date": r["event_date"], "event_time": r["event_time"], "reminder_message": r["reminder_message"], "is_open": bool(r["is_open"]), "notes": r["notes"]}
 
 
 @app.get("/api/offline/bundle")
@@ -1376,10 +1384,14 @@ def api_event_update(eid):
                 raise ApiError("تاريخ غير صالح")
     is_open = ev["is_open"] if "is_open" not in data else (1 if data["is_open"] else 0)
     notes = ev["notes"] if "notes" not in data else clean(data["notes"], 300, "الملاحظات", required=False)
+    event_time = ev["event_time"] if "event_time" not in data else clean(data["event_time"], 5, "وقت المناسبة", required=False)
+    if event_time and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", event_time):
+        raise ApiError("وقت المناسبة غير صالح")
+    reminder_message = ev["reminder_message"] if "reminder_message" not in data else clean(data["reminder_message"], 450, "نص التذكير", required=False)
     with tx() as t:
-        t.execute("UPDATE events SET event_date=?, is_open=?, notes=?, updated_at=?, updated_by=? WHERE id=?",
-                  (date, is_open, notes, now_iso(), current_user()["id"], eid))
-        audit("event.update", "event", eid, {"event_date": date, "is_open": is_open, "notes": notes})
+        t.execute("UPDATE events SET event_date=?, event_time=?, reminder_message=?, is_open=?, notes=?, updated_at=?, updated_by=? WHERE id=?",
+                  (date, event_time, reminder_message, is_open, notes, now_iso(), current_user()["id"], eid))
+        audit("event.update", "event", eid, {"event_date": date, "event_time": event_time, "is_open": is_open, "notes": notes})
     return jsonify({"ok": True})
 
 
@@ -2666,13 +2678,64 @@ import sms  # noqa: E402
 sms.register(sys.modules[__name__])
 
 
+# ------------------------------------------------------------------ تحقق ما بعد التهيئة (أعداد فقط، لا بيانات شخصية تُطبع)
+CORE_TABLES = ("users", "lines", "members", "events", "attendance", "attendance_scans", "wa_announcements", "wa_deliveries", "audit_log", "sync_ops")
+REQUIRED = {"members": ("phone", "wa_consent", "sms_consent"), "events": ("event_time", "reminder_message"),
+            "sms_devices": ("token_hash",), "sms_queue": ("dedupe_key", "status", "gateway_id"), "sms_log": ("event",)}
+
+
+def _columns(c, table):
+    if USE_PG:
+        return {r[0] for r in c.execute("SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ?", (table,)).fetchall()}
+    return {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def schema_snapshot():
+    """أعداد الصفوف في الجداول الأساسية الموجودة قبل التهيئة (None = الجدول غير موجود بعد)."""
+    c = connect()
+    try:
+        out = {}
+        for t in CORE_TABLES:
+            out[t] = c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] if _columns(c, t) else None
+        return out
+    finally:
+        c.close()
+
+
+def verify_schema(before):
+    c = connect(); ok = True
+    try:
+        print("— التحقق من الأعمدة والجداول المطلوبة —")
+        for t, cols in REQUIRED.items():
+            have = _columns(c, t)
+            for col in cols:
+                good = col in have; ok &= good
+                print(("OK   " if good else "FAIL ") + f"{t}.{col}")
+        print("— سلامة البيانات: عدد الصفوف قبل ← بعد —")
+        for t in CORE_TABLES:
+            after = c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            b = before.get(t)
+            good = b is None or after >= b; ok &= good
+            print(("OK   " if good else "FAIL ") + f"{t}: {'-' if b is None else b} ← {after}")
+        d = c.execute("SELECT COUNT(*) FROM members WHERE sms_consent <> 0").fetchone()[0]
+        good = d == 0 or (before.get("members") or 0) > 0; ok &= good
+        print(("OK   " if d == 0 else "NOTE ") + f"members بموافقة SMS مفعّلة: {d} (يجب أن تكون 0 بعد أول تهيئة: الموافقة غير مفعّلة افتراضياً)")
+        print("النتيجة:", "نجاح" if ok else "فشل")
+        return ok
+    finally:
+        c.close()
+
+
 # ------------------------------------------------------------------ سطر الأوامر
 def cli():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
     if cmd == "init-db":
         startup_checks()
+        before = schema_snapshot()
         init_db()
-        print("تم تجهيز قاعدة البيانات:", DB_PATH)
+        print("تم تجهيز قاعدة البيانات:", "PostgreSQL" if USE_PG else DB_PATH)
+        if not verify_schema(before):
+            raise SystemExit("فشل التحقق بعد التهيئة (راجع الأسطر أعلاه). لا تدمج ولا تنشر.")
     elif cmd == "create-admin":
         startup_checks()
         init_db()

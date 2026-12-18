@@ -13,16 +13,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: تثبيت عميل PostgreSQL 17 (مطابق لإصدار Neon الحديث)
+      - name: تثبيت عميل PostgreSQL 18 (مطابق لخادم Neon 18.7)
         run: |
           sudo apt-get update -y
           sudo apt-get install -y postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y postgresql-client-17
+          sudo apt-get install -y postgresql-client-18
       - name: pg_dump + تحقق + بصمة
         env:
           DATABASE_URL_DIRECT: ${{ secrets.DATABASE_URL_DIRECT }}
-          PATH_PG: /usr/lib/postgresql/17/bin
+          PATH_PG: /usr/lib/postgresql/18/bin
         run: |
           export PATH="$PATH_PG:$PATH"
           scripts/backup_pg.sh ./backups

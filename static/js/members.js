@@ -95,6 +95,7 @@
           <div class="field"><label>رقم العضوية</label><input class="input" dir="ltr" value="${edit ? m.member_no : "يُنشأ تلقائياً عند الحفظ"}" disabled></div>
           <div class="field full"><label class="chk"><input type="checkbox" name="wa_consent" ${edit && m.wa_consent ? "checked" : ""}> أوافق على استقبال تنبيهات واتساب</label>
             <span class="hint">اختياري تماماً وليس شرطاً للتسجيل، ويمكن تغييره لاحقاً. لا يُرسَل أي تنبيه لمن لم يوافق.${edit && m.wa_consent_at ? " موافقته مسجّلة في " + App.fmtTime(m.wa_consent_at) + "." : ""}${edit && m.wa_withdrawn_at ? " سُحبت موافقته في " + App.fmtTime(m.wa_withdrawn_at) + "." : ""}</span></div>
+          <div class="field full"><label class="chk"><input type="checkbox" name="sms_consent" ${edit && m.sms_consent ? "checked" : ""}> أوافق على استقبال رسائل SMS للتذكير بالمناسبات</label><span class="hint">موافقة مستقلة عن واتساب، وغير مفعّلة تلقائياً.</span></div>
           <div class="full">${App.photoPickerHtml("الصورة الشخصية")}</div>
           <div class="full"><div id="msg" class="alert err" hidden></div></div></form>`,
         foot: html`<button class="btn" id="save" data-busy="جارٍ الحفظ…">${edit ? "حفظ التعديلات" : "تسجيل العضو"}</button><button class="btn ghost" data-close>إلغاء</button>${!edit ? html`<span class="hint">تُحفظ المسودة تلقائياً على هذا الجهاز</span>` : ""}`,
@@ -108,6 +109,7 @@
         if (!edit && !val(fd, "phone")) { msg.textContent = "رقم الجوال مطلوب لتسجيل العضو"; msg.hidden = false; $("#mp", mod.el).focus(); return; }
         ["full_name", "region", "age", "phone"].forEach((k) => out.append(k, val(fd, k)));
         out.append("wa_consent", fd.has("wa_consent") ? "1" : "0");
+        out.append("sms_consent", fd.has("sms_consent") ? "1" : "0");
         if (ab) out.append("line_id", val(fd, "line_id"));
         if (force) out.append("force", "1");
         const ph = getPhoto(); if (ph) out.append("photo", ph, "photo.jpg");

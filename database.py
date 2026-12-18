@@ -337,9 +337,13 @@ def _sqlite_whatsapp(conn):
     """أعمدة موافقة واتساب للأعضاء + محفّزات المنع، + رفع قيد أقسام الصلاحيات القديم دون فقد بيانات."""
     mcols = [r[1] for r in conn.execute("PRAGMA table_info(members)").fetchall()]
     for col, ddl in (("phone", "TEXT"), ("wa_consent", "INTEGER NOT NULL DEFAULT 0"), ("wa_consent_at", "TEXT"),
-                     ("wa_consent_by", "INTEGER REFERENCES users(id)"), ("wa_withdrawn_at", "TEXT")):
+                     ("wa_consent_by", "INTEGER REFERENCES users(id)"), ("wa_withdrawn_at", "TEXT"), ("sms_consent", "INTEGER NOT NULL DEFAULT 0")):
         if col not in mcols:
             conn.execute(f"ALTER TABLE members ADD COLUMN {col} {ddl}")
+    ecols = [r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()]
+    for col, ddl in (("event_time", "TEXT NOT NULL DEFAULT ''"), ("reminder_message", "TEXT NOT NULL DEFAULT 'تذكير من لجنة الدير: نذكّركم بموعد [اسم المناسبة] يوم [التاريخ] الساعة [الوقت]. نرجو الالتزام بالحضور في الموعد. نسعد بمشاركتكم.'")):
+        if col not in ecols:
+            conn.execute(f"ALTER TABLE events ADD COLUMN {col} {ddl}")
     acols = [r[1] for r in conn.execute("PRAGMA table_info(wa_announcements)").fetchall()]
     if "line_id" not in acols:
         conn.execute("ALTER TABLE wa_announcements ADD COLUMN line_id INTEGER REFERENCES lines(id)")

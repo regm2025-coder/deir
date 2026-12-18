@@ -439,14 +439,89 @@ def register(A):
         norm = " ".join(str(text).split())
         return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12] + "-" + _dt.datetime.now(tz).date().isoformat()
 
-    def targets(d, line_id):
-        """المستهدفون: عضو فعّال + رقم + موافقة SMS سارية فقط (يُعاد فحصها لحظة السحب أيضاً)."""
-        sql = ("SELECT m.id, m.full_name, m.phone, l.name AS line_name FROM members m JOIN lines l ON l.id = m.line_id "
-               "WHERE m.active = 1 AND m.sms_consent = 1 AND m.phone IS NOT NULL AND m.phone <> ''")
-        ps = []
-        if line_id:
-            sql += " AND m.line_id = ?"; ps.append(line_id)
-        return d.execute(sql + " ORDER BY m.id", ps).fetchall()
+    AUD = {"members": "الأعضاء", "admins": "المدراء", "line_supervisors": "مشرفو الخطوط", "management": "إدارة الدير", "committee": "لجنة الدير"}
+    # الأدوار الفعلية في النظام: users.role ∈ {abbot, line_supervisor, official}، والمسؤولون (officials) لهم مناصب في أقسام org_positions.department.
+    # المدراء = حسابات abbot · مشرفو الخطوط = حسابات line_supervisor · إدارة الدير = مسؤولون بمنصب في القسم general · لجنة الدير = مسؤولون بمنصب في القسم advisory
+    # موافقة SMS (sms_consent) مسجَّلة للأعضاء فقط؛ لا سجل موافقة لحسابات الموظفين والمسؤولين، فيظهرون في المعاينة مستبعَدين ولا يُرسل لهم أبداً.
+    REASON = {"inactive": "غير فعّال", "no_phone": "بلا رقم", "no_consent": "بلا موافقة SMS"}
+    MAX_LINES, MAX_PEOPLE, MAX_SHOWN = 60, 300, 500
+    PKEY = re.compile(r"^([muo]):(\d{1,9})$")
+
+    def spec_from(data):
+        """يقرأ اختيار المستلمين. بلا أي اختيار جديد يُعامَل الطلب كالسابق: كل الأعضاء (أو خط واحد line_id)."""
+        raw_aud = data.get("audiences"); raw_lines = data.get("line_ids"); raw_people = data.get("people")
+        if raw_aud is None and raw_lines is None and raw_people is None:
+            lid = A.to_int(data["line_id"], "الخط", 1, 10**9) if data.get("line_id") not in (None, "", 0, "0") else None
+            return {"audiences": ["members"], "line_ids": [lid] if lid else [], "people": []}
+        if not all(isinstance(x, list) for x in (raw_aud or [], raw_lines or [], raw_people or [])):
+            raise ApiError("صيغة الاختيار غير صالحة", 400)
+        aud = []
+        for x in raw_aud or []:
+            if x not in AUD:
+                raise ApiError("فئة غير معروفة", 400)
+            if x not in aud:
+                aud.append(x)
+        if len(raw_lines or []) > MAX_LINES or len(raw_people or []) > MAX_PEOPLE:
+            raise ApiError("عدد الخطوط أو الأشخاص المحدّدين كبير جداً", 400)
+        lines_ = sorted({A.to_int(x, "الخط", 1, 10**9) for x in raw_lines or []})
+        people = []
+        for x in raw_people or []:
+            if not isinstance(x, str) or not PKEY.match(x):
+                raise ApiError("شخص غير صالح", 400)
+            if x not in people:
+                people.append(x)
+        return {"audiences": aud, "line_ids": lines_, "people": people}
+
+    def resolve(d, spec):
+        """يحلّ الاختيار إلى مستلمين فريدين: الشخص الواحد يظهر مرة واحدة ولو انتمى لأكثر من فئة. المؤهَّل = فعّال + رقم + موافقة SMS (أعضاء فقط)."""
+        people = {}; raw = {}; dups = [0]
+
+        def add(key, kind, row_id, name, phone, line, active, consent, cat):
+            raw[cat] = raw.get(cat, 0) + 1
+            p = people.get(key)
+            if p is None:
+                people[key] = {"key": key, "kind": kind, "id": row_id, "name": name, "phone": phone or "", "line": line or "", "active": bool(active),
+                               "consent": bool(consent) and kind == "m", "cats": [cat]}
+            elif cat not in p["cats"]:
+                p["cats"].append(cat); dups[0] += 1
+
+        def members(where, ps, cat):
+            for r in d.execute("SELECT m.id, m.full_name, m.phone, m.active, m.sms_consent, l.name AS line_name FROM members m JOIN lines l ON l.id = m.line_id WHERE " + where + " ORDER BY m.id", ps).fetchall():
+                add(f"m:{r['id']}", "m", r["id"], r["full_name"], r["phone"], r["line_name"], r["active"], r["sms_consent"], cat)
+
+        lines_ = spec["line_ids"]; inl = ",".join(str(int(x)) for x in lines_)
+        if lines_:
+            members(f"m.line_id IN ({inl})", [], "الأعضاء" if "members" in spec["audiences"] else "الخطوط")
+        elif "members" in spec["audiences"]:
+            members("1 = 1", [], AUD["members"])
+        for role, cat in (("abbot", "admins"), ("line_supervisor", "line_supervisors")):
+            if cat in spec["audiences"]:
+                for r in d.execute("SELECT u.id, u.full_name, u.phone, u.active, l.name AS line_name FROM users u LEFT JOIN lines l ON l.supervisor_id = u.id WHERE u.role = ? ORDER BY u.id", (role,)).fetchall():
+                    add(f"u:{r['id']}", "u", r["id"], r["full_name"], r["phone"], r["line_name"], r["active"], False, AUD[cat])
+        for dept, cat in (("general", "management"), ("advisory", "committee")):
+            if cat in spec["audiences"]:
+                for r in d.execute("SELECT DISTINCT o.id, o.full_name, o.phone, o.active, u.active AS uact FROM officials o JOIN official_positions op ON op.official_id = o.id "
+                                   "JOIN org_positions p ON p.id = op.position_id LEFT JOIN users u ON u.id = o.user_id WHERE p.department = ? ORDER BY o.id", (dept,)).fetchall():
+                    add(f"o:{r['id']}", "o", r["id"], r["full_name"], r["phone"], "", r["active"] and r["uact"] in (None, 1), False, AUD[cat])
+        ids = {"m": [], "u": [], "o": []}
+        for k in spec["people"]:
+            m_ = PKEY.match(k); ids[m_.group(1)].append(int(m_.group(2)))
+        if ids["m"]:
+            members(f"m.id IN ({','.join(map(str, ids['m']))})", [], "محدَّد بالاسم")
+        if ids["u"]:
+            for r in d.execute(f"SELECT u.id, u.full_name, u.phone, u.active, l.name AS line_name FROM users u LEFT JOIN lines l ON l.supervisor_id = u.id WHERE u.role IN ('abbot','line_supervisor') AND u.id IN ({','.join(map(str, ids['u']))}) ORDER BY u.id").fetchall():
+                add(f"u:{r['id']}", "u", r["id"], r["full_name"], r["phone"], r["line_name"], r["active"], False, "محدَّد بالاسم")
+        if ids["o"]:
+            for r in d.execute(f"SELECT o.id, o.full_name, o.phone, o.active, u.active AS uact FROM officials o LEFT JOIN users u ON u.id = o.user_id WHERE o.id IN ({','.join(map(str, ids['o']))}) ORDER BY o.id").fetchall():
+                add(f"o:{r['id']}", "o", r["id"], r["full_name"], r["phone"], "", r["active"] and r["uact"] in (None, 1), False, "محدَّد بالاسم")
+        elig, excl = [], []
+        for p in people.values():
+            reason = "inactive" if not p["active"] else "no_phone" if not p["phone"] else "no_consent" if not p["consent"] else None
+            if reason:
+                excl.append({**p, "reason": reason})
+            else:
+                elig.append(p)
+        return {"eligible": elig, "excluded": excl, "unique": len(people), "raw": raw, "dups": dups[0]}
 
     def gate_reason(d, c):
         if not c["enabled"]:
@@ -464,23 +539,42 @@ def register(A):
         return max(0, c["daily_limit"] - sent_d - backlog)
 
     def bc_args(d, c, data, need_text):
-        line_id = A.to_int(data["line_id"], "الخط", 1, 10**9) if data.get("line_id") not in (None, "", 0, "0") else None
         raw = str(data.get("text") or "")
         text = sms_text(raw, c["max_len"]) if (raw.strip() or need_text) else ""
-        return text, line_id
+        return text, spec_from(data)
+
+    def spec_view(spec):
+        return {"audiences": spec["audiences"], "lines": len(spec["line_ids"]), "people": len(spec["people"])}
+
+    @app.get("/api/sms/broadcast/people")
+    @A.abbot_required
+    @guard
+    def api_sms_broadcast_people():
+        """بحث بالاسم لاختيار أشخاص بعينهم (أعضاء، حسابات، مسؤولون). لا أرقام كاملة: مقنَّعة فقط، ويُبيَّن هل لهم موافقة SMS."""
+        q = (request.args.get("q") or "").strip()
+        if len(q) < 2:
+            return jsonify({"ok": True, "items": []})
+        d = db(); nq = "%" + A.norm_name(q).replace("%", "").replace("_", "") + "%"; lq = "%" + q.replace("%", "").replace("_", "").lower() + "%"
+        out = []
+        for r in d.execute("SELECT m.id, m.full_name, m.phone, m.active, m.sms_consent, l.name AS ln FROM members m JOIN lines l ON l.id = m.line_id WHERE m.name_norm LIKE ? ORDER BY m.full_name LIMIT 15", (nq,)).fetchall():
+            out.append({"key": f"m:{r['id']}", "name": r["full_name"], "type": "عضو", "line": r["ln"], "phone": mask(r["phone"]) if r["phone"] else "", "active": bool(r["active"]), "consent": bool(r["sms_consent"])})
+        for r in d.execute("SELECT u.id, u.full_name, u.phone, u.active, u.role, l.name AS ln FROM users u LEFT JOIN lines l ON l.supervisor_id = u.id WHERE u.role IN ('abbot','line_supervisor') AND lower(u.full_name) LIKE ? ORDER BY u.full_name LIMIT 10", (lq,)).fetchall():
+            out.append({"key": f"u:{r['id']}", "name": r["full_name"], "type": "مدير" if r["role"] == "abbot" else "مشرف خط", "line": r["ln"] or "", "phone": mask(r["phone"]) if r["phone"] else "", "active": bool(r["active"]), "consent": False})
+        for r in d.execute("SELECT o.id, o.full_name, o.phone, o.active FROM officials o WHERE lower(o.full_name) LIKE ? ORDER BY o.full_name LIMIT 10", (lq,)).fetchall():
+            out.append({"key": f"o:{r['id']}", "name": r["full_name"], "type": "مسؤول", "line": "", "phone": mask(r["phone"]) if r["phone"] else "", "active": bool(r["active"]), "consent": False})
+        return jsonify({"ok": True, "items": out})
 
     @app.post("/api/sms/broadcast/preview")
     @A.abbot_required
     @guard
     def api_sms_broadcast_preview():
-        """معاينة دون أي كتابة: عدد المستهدفين وأسماؤهم (أرقام مقنَّعة) وسبب المنع إن وُجد."""
+        """معاينة دون أي كتابة: المستلمون بأسمائهم (أرقام مقنَّعة) وأعدادهم والمستبعَدون وأسبابهم وسبب المنع إن وُجد."""
         d = db(); c = cfg(d)
-        text, line_id = bc_args(d, c, A.body(), False)
-        rows = targets(d, line_id)
-        qs = " AND m.line_id = ?" if line_id else ""
-        base = [line_id] if line_id else []
-        active = d.execute("SELECT COUNT(*) AS n FROM members m WHERE m.active = 1" + qs, base).fetchone()["n"]
-        with_phone = d.execute("SELECT COUNT(*) AS n FROM members m WHERE m.active = 1 AND m.phone IS NOT NULL AND m.phone <> ''" + qs, base).fetchone()["n"]
+        text, spec = bc_args(d, c, A.body(), False)
+        rs = resolve(d, spec); rows = rs["eligible"]
+        considered = rs["unique"]
+        active = considered - sum(1 for p in rs["excluded"] if p["reason"] == "inactive")
+        with_phone = active - sum(1 for p in rs["excluded"] if p["reason"] == "no_phone")
         already = 0
         if text and rows:
             pre = f"bc:{bid_for(text)}:m:"
@@ -493,19 +587,23 @@ def register(A):
             if not text:
                 reason, code = "اكتب نص الرسالة أولاً.", "text_required"
             elif not rows:
-                reason, code = "لا يوجد أعضاء مستهدفون (رقم + موافقة SMS).", "no_recipients"
+                reason, code = "لا يوجد مستلمون مؤهَّلون (فعّال + رقم + موافقة SMS).", "no_recipients"
             elif new == 0:
                 reason, code = "أُضيفت هذه الرسالة لكل المستهدفين اليوم؛ لا جديد.", "already_queued"
             elif len(rows) > MAX_BULK:
-                reason, code = f"عدد المستهدفين {len(rows)} يتجاوز {MAX_BULK} في الرسالة الواحدة. اختر خطاً محدداً.", "over_limit"
+                reason, code = f"عدد المستهدفين {len(rows)} يتجاوز {MAX_BULK} في الرسالة الواحدة. قلّل الاختيار.", "over_limit"
             elif new > cap:
-                reason, code = f"يتجاوز السعة المتاحة اليوم ({cap}) حسب الحد اليومي والطابور الحالي. اختر خطاً أو انتظر.", "over_capacity"
+                reason, code = f"يتجاوز السعة المتاحة اليوم ({cap}) حسب الحد اليومي والطابور الحالي. قلّل الاختيار أو انتظر.", "over_capacity"
         seg = 0 if not text else (1 if len(text) <= 70 else -(-len(text) // 67))
+        by_reason = {k: sum(1 for p in rs["excluded"] if p["reason"] == k) for k in REASON}
         return jsonify({"ok": True, "targets": len(rows), "new": new, "already_queued": already, "active_members": active, "with_phone": with_phone,
                         "excluded_no_phone": active - with_phone, "excluded_no_consent": with_phone - len(rows),
+                        "unique_people": considered, "duplicates_merged": rs["dups"], "by_audience": rs["raw"], "excluded_by_reason": by_reason, "spec": spec_view(spec),
                         "can_send": reason is None, "blocked_reason": reason, "blocked_code": code, "capacity": cap, "chars": len(text), "segments_each": seg,
                         "hours_estimate": -(-new // max(1, c["hourly_limit"])) if new else 0, "max_len": c["max_len"],
-                        "sample": [{"name": r["full_name"], "phone": mask(r["phone"]), "line": r["line_name"]} for r in rows[:50]]})
+                        "sample": [{"key": r["key"], "name": r["name"], "phone": mask(r["phone"]), "line": r["line"], "cats": r["cats"]} for r in rows[:MAX_SHOWN]],
+                        "excluded": [{"key": r["key"], "name": r["name"], "line": r["line"], "cats": r["cats"], "reason": r["reason"],
+                                      "reason_label": REASON[r["reason"]] + (" (لا سجل موافقة للموظفين)" if r["reason"] == "no_consent" and r["kind"] != "m" else "")} for r in rs["excluded"][:MAX_SHOWN]]})
 
     @app.post("/api/sms/broadcast")
     @A.abbot_required
@@ -516,12 +614,15 @@ def register(A):
         reason, code = gate_reason(d, c)
         if reason:
             raise ApiError(reason, 409, code=code)
-        text, line_id = bc_args(d, c, A.body(), True)
-        rows = targets(d, line_id)
+        data = A.body()
+        text, spec = bc_args(d, c, data, True)
+        rows = resolve(d, spec)["eligible"]
         if not rows:
-            raise ApiError("لا يوجد أعضاء مستهدفون (رقم + موافقة SMS).", 400, code="no_recipients")
+            raise ApiError("لا يوجد مستلمون مؤهَّلون (فعّال + رقم + موافقة SMS).", 400, code="no_recipients")
+        if data.get("expected") is not None and A.to_int(data["expected"], "العدد المتوقع", 0, 10**9) != len(rows):
+            raise ApiError(f"تغيّر عدد المستلمين منذ المعاينة ({len(rows)} الآن). أعد المعاينة.", 409, code="recipients_changed")
         if len(rows) > MAX_BULK:
-            raise ApiError(f"عدد المستهدفين {len(rows)} يتجاوز {MAX_BULK} في الرسالة الواحدة. اختر خطاً محدداً.", 409, code="over_limit")
+            raise ApiError(f"عدد المستهدفين {len(rows)} يتجاوز {MAX_BULK} في الرسالة الواحدة. قلّل الاختيار.", 409, code="over_limit")
         bid = bid_for(text); pre = f"bc:{bid}:m:"
         have = {r["dedupe_key"] for r in d.execute("SELECT dedupe_key FROM sms_queue WHERE dedupe_key LIKE ?", (pre + "%",)).fetchall()}
         new = [r for r in rows if f"{pre}{r['id']}" not in have]
@@ -531,7 +632,7 @@ def register(A):
         queued = dup = 0
         with tx() as t:
             for m in rows:
-                body = sms_text(A.wa_text(text, m["full_name"]), c["max_len"])
+                body = sms_text(A.wa_text(text, m["name"]), c["max_len"])
                 cur = t.execute("INSERT INTO sms_queue(dedupe_key, kind, phone, body, member_id, status, created_at, created_by, gateway_id) "
                                 "VALUES (?, 'announcement', ?, ?, ?, 'pending', ?, ?, ?) ON CONFLICT(dedupe_key) DO NOTHING",
                                 (f"{pre}{m['id']}", m["phone"], body, m["id"], A.now_iso(), g.user["id"], "deir-" + secrets.token_hex(10)))
@@ -539,7 +640,7 @@ def register(A):
                     queued += 1
                 else:
                     dup += 1
-            A.audit("sms.broadcast", "sms_broadcast", bid, {"targets": len(rows), "queued": queued, "duplicates_skipped": dup, "line_id": line_id})
+            A.audit("sms.broadcast", "sms_broadcast", bid, {"targets": len(rows), "queued": queued, "duplicates_skipped": dup, **spec_view(spec)})
             log(t, "info", "broadcast_queued", None, None, f"{bid} queued={queued} dup={dup}")
         return jsonify({"ok": True, "bid": bid, "targets": len(rows), "queued": queued, "duplicates_skipped": dup}), 201
 

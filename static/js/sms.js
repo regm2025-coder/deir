@@ -6,7 +6,9 @@
   const ST = { pending: ["بانتظار الهاتف", "warn"], processing: ["قيد الإرسال", "warn"], sent: ["أُرسلت", "ok"], failed: ["فشلت", "err"] };
   const KIND = { test: "اختبار", manual: "يدوية", announcement: "إعلان" };
 
-  const BC = { text: "", line: "", pv: null };   // نص الرسالة الجماعية والمعاينة تبقى عند تحديث الصفحة
+  const BC = { text: "", aud: ["members"], lines: [], people: {}, pv: null };
+  const AUDS = [["members", "الأعضاء"], ["admins", "المدراء"], ["line_supervisors", "مشرفو الخطوط"], ["management", "إدارة الدير"], ["committee", "لجنة الدير"]];
+  const spec = () => ({ audiences: BC.aud, line_ids: BC.lines.map(Number), people: Object.keys(BC.people) });
 
   App.route("/sms", async (view) => {
     App.setTitle("رسائل SMS");
@@ -47,10 +49,13 @@
           <div class="stack" style="max-width:640px">
             ${gate ? html`<p class="hint" style="color:var(--danger,#b3261e)">لا يمكن الإرسال الآن: ${gate}</p>` : ""}
             <div class="field"><label>نص الرسالة (يمكن استخدام {الاسم} للاسم الأول)</label><textarea class="input" id="bc-text" rows="4" maxlength="900">${BC.text}</textarea><div class="hint" id="bc-cnt"></div></div>
-            <div class="field"><label>الخط (اختياري)</label><select class="select" id="bc-line"><option value="">كل الخطوط</option>${lines.map((l) => html`<option value="${l.id}" ${String(l.id) === BC.line ? "selected" : ""}>${l.name}</option>`)}</select></div>
+            <div class="field"><label>الفئات</label><div class="row" id="bc-aud" style="gap:.75rem;flex-wrap:wrap">${AUDS.map(([k, n]) => html`<label class="row" style="gap:.3rem"><input type="checkbox" value="${k}" ${BC.aud.includes(k) ? "checked" : ""}> ${n}</label>`)}</div>
+              <div class="hint">الإرسال لا يتم إلا لمن له رقم وموافقة SMS مسجَّلة. الموافقة مسجَّلة للأعضاء فقط، فسيظهر المدراء والمشرفون والمسؤولون في المعاينة مستبعَدين (لا سجل موافقة لهم).</div></div>
+            <div class="field"><label>الخطوط (اختر واحداً أو أكثر؛ بلا اختيار = كل الخطوط للأعضاء)</label><div class="row" id="bc-lines" style="gap:.75rem;flex-wrap:wrap">${lines.map((l) => html`<label class="row" style="gap:.3rem"><input type="checkbox" value="${l.id}" ${BC.lines.includes(String(l.id)) ? "checked" : ""}> ${l.name}</label>`)}</div></div>
+            <div class="field"><label>أشخاص بالاسم</label><input class="input" id="bc-q" placeholder="ابحث بالاسم (حرفان على الأقل)" autocomplete="off"><div id="bc-res" class="small"></div><div class="row" id="bc-chips" style="gap:.4rem;flex-wrap:wrap;margin-top:.4rem"></div></div>
             <div class="row" style="gap:.5rem;flex-wrap:wrap"><button class="btn ghost" id="bc-prev">معاينة المستلمين</button><button class="btn" id="bc-send" disabled>إرسال الرسالة الجماعية</button></div>
             <div id="bc-out"></div>
-            <p class="hint">تُضاف الرسائل إلى الطابور فقط، ويرسلها الهاتف على دفعات ضمن حدود الساعة واليوم. لا تُرسَل إلا لعضو فعّال له رقم وموافقة SMS سارية (تُفحص لحظة الإرسال أيضاً). النص نفسه لا يُرسل لنفس العضو مرتين في اليوم.</p>
+            <p class="hint">تُضاف الرسائل إلى الطابور فقط، ويرسلها الهاتف على دفعات ضمن حدود الساعة واليوم. لا تُرسَل إلا لشخص فعّال له رقم وموافقة SMS سارية (والشخص الواحد يُحسب مرة ولو انتمى لعدة فئات) (تُفحص لحظة الإرسال أيضاً). النص نفسه لا يُرسل لنفس العضو مرتين في اليوم.</p>
           </div>
           ${s.broadcasts && s.broadcasts.length ? html`<div class="table-wrap" style="margin-top:1rem"><table class="t"><thead><tr><th>الرسالة</th><th>المستلمون</th><th>بانتظار</th><th>أُرسلت</th><th>فشلت</th><th>الوقت</th></tr></thead><tbody>${s.broadcasts.map((b) => html`<tr><td class="small" dir="auto">${b.preview}</td><td>${b.total}</td><td>${b.counts.pending + b.counts.processing}</td><td>${b.counts.sent}</td>
             <td>${b.counts.failed}${Object.keys(b.errors).length ? html` <span class="small muted">(${Object.entries(b.errors).map(([k, v]) => k + " " + v).join("، ")})</span>` : ""}</td><td class="small">${App.fmtTime(b.created_at)}</td></tr>`)}</tbody></table></div>` : ""}</section>
@@ -60,30 +65,49 @@
             <td>${i.status === "failed" ? html`<button class="btn sm ghost" data-retry="${i.id}" data-risk="${i.needs_review ? 1 : 0}">إعادة</button>` : i.status === "pending" ? html`<button class="btn sm ghost" data-cancel="${i.id}">إلغاء</button>` : ""}</td></tr>`)}</tbody></table></div>` : html`<p class="muted">لا رسائل بعد.</p>`}</section>
         <section class="card"><div class="card-head"><h3>سجل الأحداث والأخطاء</h3></div>
           ${s.log.length ? html`<ul class="oplist">${s.log.map((l) => html`<li class="op ${l.level === "error" ? "failed" : ""}"><div><b>${l.event}</b> <span class="small muted">${App.fmtTime(l.ts)}${l.queue_id ? " · رسالة " + l.queue_id : ""}</span><div class="small">${l.detail}</div></div></li>`)}</ul>` : html`<p class="muted">لا أحداث.</p>`}</section>`.s;
-      const bt = $("#bc-text"), bl = $("#bc-line"), bs = $("#bc-send"), out = $("#bc-out");
+      const bt = $("#bc-text"), bs = $("#bc-send"), out = $("#bc-out");
       const cnt = () => { const n = bt.value.length; $("#bc-cnt").textContent = n ? `${n} حرفاً — ${n <= 70 ? 1 : Math.ceil(n / 67)} جزء للرسالة الواحدة` : ""; };
       const stale = () => { BC.pv = null; bs.disabled = true; out.innerHTML = ""; };
       const showPv = (pv) => {
-        out.innerHTML = html`<div class="card" style="padding:.75rem"><p><b>${pv.targets}</b> عضو مستهدف (من ${pv.active_members} فعّال: ${pv.excluded_no_phone} بلا رقم، ${pv.excluded_no_consent} بلا موافقة SMS).${pv.already_queued ? html` منهم <b>${pv.already_queued}</b> أُضيفت لهم هذه الرسالة اليوم.` : ""}</p>
+        const ba = Object.entries(pv.by_audience || {}).map(([k, v]) => `${k}: ${v}`).join("، ");
+        const ex = pv.excluded_by_reason || {};
+        out.innerHTML = html`<div class="card" style="padding:.75rem"><p><b>${pv.targets}</b> مستلم مؤهَّل من ${pv.unique_people} شخصاً فريداً${pv.duplicates_merged ? html` (دُمج ${pv.duplicates_merged} تكرار بين الفئات)` : ""}.${pv.already_queued ? html` منهم <b>${pv.already_queued}</b> أُضيفت لهم هذه الرسالة اليوم.` : ""}</p>
+          <p class="small muted">${ba ? ba + " · " : ""}مستبعَدون: ${ex.inactive || 0} غير فعّال، ${ex.no_phone || 0} بلا رقم، ${ex.no_consent || 0} بلا موافقة SMS</p>
           <p class="small muted">الجديد: ${pv.new} · السعة المتاحة اليوم: ${pv.capacity} · ${pv.chars} حرفاً (${pv.segments_each} جزء للرسالة)${pv.hours_estimate ? ` · الإرسال يستغرق نحو ${pv.hours_estimate} ساعة` : ""}</p>
           ${pv.blocked_reason ? html`<p style="color:var(--danger,#b3261e)">${pv.blocked_reason}</p>` : ""}
-          ${pv.sample.length ? html`<div class="table-wrap" style="max-height:260px;overflow:auto"><table class="t"><thead><tr><th>الاسم</th><th>الجوال</th><th>الخط</th></tr></thead><tbody>${pv.sample.map((x) => html`<tr><td>${x.name}</td><td dir="ltr" class="num">${x.phone}</td><td>${x.line}</td></tr>`)}</tbody></table></div>${pv.targets > pv.sample.length ? html`<p class="small muted">… و${pv.targets - pv.sample.length} آخرون</p>` : ""}` : ""}</div>`.s;
+          ${pv.sample.length ? html`<div class="table-wrap" style="max-height:260px;overflow:auto"><table class="t"><thead><tr><th>الاسم</th><th>الجوال</th><th>الخط</th><th>الفئة</th></tr></thead><tbody>${pv.sample.map((x) => html`<tr><td>${x.name}</td><td dir="ltr" class="num">${x.phone}</td><td>${x.line}</td><td class="small">${x.cats.join("، ")}</td></tr>`)}</tbody></table></div>${pv.targets > pv.sample.length ? html`<p class="small muted">… و${pv.targets - pv.sample.length} آخرون</p>` : ""}` : ""}
+          ${pv.excluded && pv.excluded.length ? html`<details style="margin-top:.5rem"><summary class="small">المستبعَدون (${pv.excluded.length}) — لن يُرسل لهم</summary><div class="table-wrap" style="max-height:220px;overflow:auto"><table class="t"><thead><tr><th>الاسم</th><th>السبب</th><th>الفئة</th></tr></thead><tbody>${pv.excluded.map((x) => html`<tr><td>${x.name}</td><td class="small">${x.reason_label}</td><td class="small">${x.cats.join("، ")}</td></tr>`)}</tbody></table></div></details>` : ""}</div>`.s;
         bs.disabled = !pv.can_send;
       };
+      const chips = () => { $("#bc-chips").innerHTML = Object.entries(BC.people).map(([k, n]) => html`<span class="badge gray" style="gap:.3rem">${n} <button type="button" class="btn sm ghost" data-rm="${k}" aria-label="إزالة" style="padding:0 .35rem">×</button></span>`.s).join(""); $$("[data-rm]").forEach((b) => (b.onclick = () => { delete BC.people[b.dataset.rm]; chips(); stale(); })); };
+      $("#bc-aud").onchange = () => { BC.aud = $$("#bc-aud input:checked").map((i) => i.value); stale(); };
+      $("#bc-lines").onchange = () => { BC.lines = $$("#bc-lines input:checked").map((i) => i.value); stale(); };
+      let qt = null;
+      $("#bc-q").oninput = (e) => {
+        clearTimeout(qt); const v = e.target.value.trim(), res = $("#bc-res");
+        if (v.length < 2) { res.innerHTML = ""; return; }
+        qt = setTimeout(async () => {
+          try {
+            const r = await api("/sms/broadcast/people?q=" + encodeURIComponent(v));
+            res.innerHTML = r.items.length ? r.items.map((x) => html`<div class="row" style="gap:.5rem;align-items:center"><button type="button" class="btn sm ghost" data-add="${x.key}" data-nm="${x.name}">+ إضافة</button><span>${x.name}</span><span class="muted">${x.type}${x.line ? " · " + x.line : ""}${x.phone ? " · " + x.phone : " · بلا رقم"}${x.active ? "" : " · غير فعّال"}${x.consent ? "" : " · بلا موافقة SMS"}</span></div>`.s).join("") : "لا نتائج";
+            $$("[data-add]").forEach((b) => (b.onclick = () => { BC.people[b.dataset.add] = b.dataset.nm; chips(); stale(); $("#bc-q").value = ""; res.innerHTML = ""; }));
+          } catch (er) { res.textContent = er.message; }
+        }, 250);
+      };
+      chips();
       bt.value = BC.text; cnt();
       bt.oninput = () => { BC.text = bt.value; cnt(); stale(); };
-      bl.onchange = () => { BC.line = bl.value; stale(); };
       if (BC.pv) showPv(BC.pv);
       $("#bc-prev").onclick = (e) => busy(e.currentTarget, async () => {
-        try { BC.pv = await api("/sms/broadcast/preview", { method: "POST", body: { text: bt.value, line_id: bl.value || null } }); showPv(BC.pv); }
+        try { BC.pv = await api("/sms/broadcast/preview", { method: "POST", body: { text: bt.value, ...spec() } }); showPv(BC.pv); }
         catch (er) { out.innerHTML = html`<p style="color:var(--danger,#b3261e)">${er.message}</p>`.s; }
       });
       bs.onclick = async (e) => {
         const pv = BC.pv; if (!pv || !pv.can_send) return;
-        if (!confirm(`سيُضاف ${pv.new} رسالة إلى الطابور ويرسلها الهاتف على دفعات. هل تريد المتابعة؟`)) return;
+        if (!confirm(`سيُضاف ${pv.new} رسالة (${pv.targets} مستلماً) إلى الطابور ويرسلها الهاتف على دفعات. هل تريد المتابعة؟`)) return;
         await busy(bs, async () => {   // busy يعطّل الزر أثناء التنفيذ فيمنع الضغط المكرر؛ والخادم يمنع التكرار أيضاً
           try {
-            const r = await api("/sms/broadcast", { method: "POST", body: { text: bt.value, line_id: bl.value || null } });
+            const r = await api("/sms/broadcast", { method: "POST", body: { text: bt.value, ...spec(), expected: pv.targets } });
             toast(`أُضيفت ${r.queued} رسالة إلى الطابور${r.duplicates_skipped ? `، وتُخطّيت ${r.duplicates_skipped} مكررة` : ""}`);
             BC.pv = null; await load();
           } catch (er) { toast(er.message, "err"); stale(); }

@@ -63,7 +63,7 @@ try:
         check("existing bulk toggle still present and locked", pg.locator("#t-bulk").count() == 1 and pg.locator("#t-bulk").is_disabled())
         pg.fill("#bc-text", "السلام عليكم {الاسم}، اجتماع الخميس"); pg.click("#bc-prev")
         check("preview while sending is OFF: shows reason, send stays disabled", poll(lambda: "الإرسال العام متوقف" in pg.inner_text("#bc-out"), 10) and pg.locator("#bc-send").is_disabled(), pg.inner_text("#bc-out")[:200])
-        check("preview shows exact target count (phone + SMS consent only)", f"{N} عضو مستهدف" in pg.inner_text("#bc-out").replace("\n", " "), pg.inner_text("#bc-out")[:200])
+        check("preview shows exact target count (phone + SMS consent only)", f"{N} مستلم مؤهَّل" in pg.inner_text("#bc-out").replace("\n", " "), pg.inner_text("#bc-out")[:200])
         check("no raw phone numbers in preview", not any(str(r[0]) in pg.inner_text("#bc-out") for r in sql("SELECT phone FROM members WHERE sms_consent = 1")))
         # تجهيز: جهاز + تفعيل + رسالة اختبار ناجحة (بوابة وهمية) ثم تفعيل الجماعي بالزر الموجود (يدوياً كما سيفعل المشرف)
         pg.click("#nd"); pg.fill("#ndf input[name=name]", "هاتف"); pg.click("#ndf button[type=submit]"); pg.wait_for_selector("#tkv"); tok = pg.input_value("#tkv"); pg.click("#cl"); pg.wait_for_selector("#t-on")

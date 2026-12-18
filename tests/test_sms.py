@@ -547,6 +547,169 @@ class T(unittest.TestCase):
         self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE kind = 'announcement'").fetchone()["n"], 0)
         self.assertEqual(self.status()["config"]["bulk_enabled"], 1)                                      # لم يُغيَّر أي إعداد
 
+    # ---------------------------------------------------------------- موافقات الموظفين
+    def staff_world(self):
+        ids = self.aud_world()
+        c = self.con
+        c.execute("DELETE FROM staff_sms_consent")                       # جدول الحالة فقط؛ السجل للإضافة فقط ولا يُحذف
+        T.ab_id = c.execute("SELECT id FROM users WHERE role = 'abbot' LIMIT 1").fetchone()["id"]
+        T.sup_id = c.execute("SELECT id FROM users WHERE role = 'line_supervisor' AND phone LIKE '%771600001' ORDER BY id LIMIT 1").fetchone()["id"]
+        c.execute("UPDATE users SET phone = ?, active = 1 WHERE id = ?", ("967771111001", T.ab_id))
+        c.execute("UPDATE users SET active = 1 WHERE id = ?", (T.sup_id,))
+        for k, ph in (("both", "96777600001"), ("adv", "96777600002"), ("lin", "96777600004")):
+            c.execute("UPDATE officials SET phone = ?, active = 1 WHERE id = ?", (ph, T.org_ids[k]))
+        return ids
+
+    def grant(self, typ, sid, **kw):
+        body = {"consent": True, "source": "in_person", "attested": True}; body.update(kw)
+        return self.ab.post(f"/api/sms/staff/{typ}/{sid}/consent", body)
+
+    def test_24_staff_default_not_consenting_and_listing(self):
+        self.staff_world()
+        mc = self.con.execute("SELECT COUNT(*) AS n FROM members WHERE sms_consent = 1").fetchone()["n"]
+        r = self.ab.get("/api/sms/staff"); self.assertEqual(r.status_code, 200, r.json); j = r.json
+        self.assertEqual((j["granted"], j["eligible"]), (0, 0))                     # لا أحد موافق تلقائياً
+        self.assertTrue(all(x["state"] == "none" and not x["consent"] and not x["eligible"] for x in j["items"]))
+        cats = {c for x in j["items"] for c in x["cats"]}; self.assertEqual(cats, {"المدراء", "مشرفو الخطوط", "إدارة الدير", "لجنة الدير"})
+        names = {x["name"] for x in j["items"]}
+        self.assertIn("مسؤول مشترك الفئتين", names); self.assertNotIn("مسؤول خطوط", names)   # قسم الخطوط غير مشمول
+        both = [x for x in j["items"] if x["name"] == "مسؤول مشترك الفئتين"]; self.assertEqual(len(both), 1); self.assertEqual(sorted(both[0]["cats"]), ["إدارة الدير", "لجنة الدير"])
+        self.assertNotIn("96777600001", str(j))                                     # أرقام مقنَّعة
+        self.assertEqual([x["name"] for x in self.ab.get("/api/sms/staff?q=" + "لجنة فقط").json["items"]], ["مسؤول لجنة فقط"])
+        self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM staff_sms_consent").fetchone()["n"], 0)
+        # الأعضاء لم يتأثروا
+        self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM members WHERE sms_consent = 1").fetchone()["n"], mc)
+
+    def test_25_grant_requirements_fields_and_permissions(self):
+        self.staff_world(); o = T.org_ids["both"]
+        base = f"/api/sms/staff/official/{o}/consent"
+        self.assertEqual(self.ab.post(base, {"consent": True, "attested": True}).json["code"], "source_required")
+        self.assertEqual(self.ab.post(base, {"consent": True, "source": "in_person"}).json["code"], "attestation_required")
+        self.assertEqual(self.ab.post(base, {"consent": True, "source": "in_person", "attested": "yes"}).status_code, 400)   # إقرار صريح true فقط
+        self.assertEqual(self.ab.post(base, {"consent": True, "source": "bogus", "attested": True}).status_code, 400)
+        self.assertEqual(self.ab.post(base, {"source": "in_person"}).status_code, 400)
+        self.con.execute("UPDATE officials SET phone = NULL WHERE id = ?", (o,))
+        self.assertEqual(self.grant("official", o).json["code"], "no_phone")
+        self.con.execute("UPDATE officials SET phone = '96777600001' WHERE id = ?", (o,))
+        self.assertEqual(self.grant("official", T.org_ids["lin"]).status_code, 404)             # قسم الخطوط غير مؤهَّل
+        self.assertEqual(self.grant("official", 99999).status_code, 404); self.assertEqual(self.grant("member", 1).status_code, 400)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM staff_sms_consent").fetchone()["n"], 0)   # المرفوض لا يترك أثراً
+        r = self.grant("official", o); self.assertEqual((r.status_code, r.json["changed"], r.json["item"]["consent"], r.json["item"]["state"]), (200, True, True, "granted"), r.json)
+        row = self.con.execute("SELECT * FROM staff_sms_consent WHERE subject_type = 'official' AND subject_id = ?", (o,)).fetchone()
+        self.assertEqual((row["consent"], row["granted_by"], row["source"], row["attested"], row["phone"], row["revoked_at"]), (1, T.ab_id, "in_person", 1, "96777600001", None))
+        self.assertTrue(row["granted_at"])
+        it = r.json["item"]; self.assertEqual((it["granted_by"], it["source"], it["attested"]), ("مشرف الدير", "مباشرة (وجهاً لوجه)", True))
+        lg = self.con.execute("SELECT * FROM staff_sms_consent_log WHERE subject_type = 'official' AND subject_id = ?", (o,)).fetchall()
+        self.assertEqual([(x["action"], x["by_user"], x["attested"]) for x in lg][-1], ("grant", T.ab_id, 1))
+        n = len(lg); self.assertFalse(self.grant("official", o).json["changed"])                 # لا تكرار في السجل
+        self.assertEqual(len(self.con.execute("SELECT 1 FROM staff_sms_consent_log WHERE subject_type = 'official' AND subject_id = ?", (o,)).fetchall()), n)
+        # مدير ومشرف خط
+        self.assertEqual(self.grant("user", T.ab_id, source="phone_call").status_code, 200); self.assertEqual(self.grant("user", T.sup_id, source="written").status_code, 200)
+        self.assertEqual(self.ab.get("/api/sms/staff").json["granted"], 3)
+        # الصلاحيات: مشرف الخط والزائر لا يملكان شيئاً
+        for call in (lambda c: c.get("/api/sms/staff"), lambda c: c.post(base, {"consent": True, "source": "in_person", "attested": True}), lambda c: c.get(f"/api/sms/staff/official/{o}/history")):
+            self.assertEqual(call(self.sup).status_code, 403); self.assertEqual(call(C()).status_code, 401)
+
+    def test_26_revoke_keeps_history_and_regrant(self):
+        self.staff_world(); o = T.org_ids["adv"]
+        self.grant("official", o, note="أخذها المدير"); before = self.con.execute("SELECT granted_at, granted_by FROM staff_sms_consent WHERE subject_id = ? AND subject_type = 'official'", (o,)).fetchone()
+        r = self.ab.post(f"/api/sms/staff/official/{o}/consent", {"consent": False}); self.assertEqual((r.status_code, r.json["changed"], r.json["item"]["state"], r.json["item"]["consent"]), (200, True, "revoked", False), r.json)
+        row = self.con.execute("SELECT * FROM staff_sms_consent WHERE subject_type = 'official' AND subject_id = ?", (o,)).fetchone()
+        self.assertEqual((row["consent"], row["revoked_by"], row["granted_at"], row["granted_by"]), (0, T.ab_id, before["granted_at"], before["granted_by"]))   # سجل المنح السابق باقٍ
+        self.assertTrue(row["revoked_at"]); it = r.json["item"]; self.assertEqual(it["revoked_by"], "مشرف الدير"); self.assertTrue(it["granted_at"] and it["revoked_at"])
+        self.assertFalse(self.ab.post(f"/api/sms/staff/official/{o}/consent", {"consent": False}).json["changed"])           # إلغاء مكرر: لا أثر
+        h = self.ab.get(f"/api/sms/staff/official/{o}/history").json["items"]; self.assertEqual([x["action"] for x in h], ["revoke", "grant"]); self.assertEqual(h[1]["by"], "مشرف الدير")
+        # السجل لا يُعدَّل ولا يُحذف
+        for q in ("UPDATE staff_sms_consent_log SET note = 'x'", "DELETE FROM staff_sms_consent_log"):
+            with self.assertRaises(Exception): self.con.execute(q)
+        self.assertEqual(self.grant("official", o, source="written").status_code, 200)                                       # إعادة المنح بعد الإلغاء
+        row = self.con.execute("SELECT consent, revoked_at, source FROM staff_sms_consent WHERE subject_type = 'official' AND subject_id = ?", (o,)).fetchone(); self.assertEqual((row["consent"], row["revoked_at"], row["source"]), (1, None, "written"))
+        self.assertEqual(len(self.ab.get(f"/api/sms/staff/official/{o}/history").json["items"]), 3)
+        # تغيّر الرقم يُسقط الموافقة دون حذف شيء
+        self.con.execute("UPDATE officials SET phone = '96777699999' WHERE id = ?", (o,))
+        it = [x for x in self.ab.get("/api/sms/staff").json["items"] if x["id"] == o and x["type"] == "official"][0]; self.assertEqual((it["consent"], it["state"], it["eligible"]), (False, "stale", False))
+
+    def test_27_broadcast_uses_staff_consent_and_excludes_others(self):
+        ids = self.staff_world()
+        self.grant("user", T.ab_id); self.grant("official", T.org_ids["both"])
+        sp = {"audiences": ["admins", "line_supervisors", "management", "committee"]}
+        p = self.pv(**sp)
+        self.assertEqual(p["targets"], 2); self.assertEqual({x["name"] for x in p["sample"]}, {"مشرف الدير", "مسؤول مشترك الفئتين"})
+        ex = {x["name"]: x["reason"] for x in p["excluded"]}
+        self.assertEqual(ex["مسؤول لجنة فقط"], "no_consent"); self.assertEqual(ex["مسؤول معطّل"], "inactive")
+        self.assertTrue(any(v == "no_consent" for k, v in ex.items() if k == "مشرف"))                      # مشرف الخط لم يوافق
+        # حتى لو اختاره المدير بالاسم: غير الموافق مستبعَد
+        q = self.pv(people=["o:%d" % T.org_ids["adv"], "u:%d" % T.sup_id, "o:%d" % T.org_ids["both"]]); self.assertEqual(q["targets"], 1)
+        # تداخل: الموافق في فئتين وبالاسم يُحسب مرة
+        t = self.pv(audiences=["management", "committee"], people=["o:%d" % T.org_ids["both"]]); self.assertEqual(t["targets"], 1)
+        self.assertEqual(sorted(t["sample"][0]["cats"]), sorted(["إدارة الدير", "لجنة الدير", "محدَّد بالاسم"]))
+        # أعضاء وموظفون معاً
+        m = self.pv(audiences=["members", "admins"], people=["o:%d" % T.org_ids["both"]]); self.assertEqual(m["targets"], 3 + 2)
+        r = self.ab.post("/api/sms/broadcast", {"text": "إعلان للموظفين", "expected": 2, **sp}); self.assertEqual((r.status_code, r.json["queued"]), (201, 2), r.json)
+        rows = self.con.execute("SELECT * FROM sms_queue WHERE kind = 'announcement' ORDER BY id").fetchall()
+        self.assertEqual(sorted((x["recipient_type"], x["recipient_id"], x["member_id"]) for x in rows), sorted([("user", T.ab_id, None), ("official", T.org_ids["both"], None)]))
+        self.assertTrue(all(x["dedupe_key"].startswith("bc:") and (":u:" in x["dedupe_key"] or ":o:" in x["dedupe_key"]) for x in rows))
+        r2 = self.ab.post("/api/sms/broadcast", {"text": "إعلان للموظفين", **sp}); self.assertEqual((r2.json["queued"], r2.json["duplicates_skipped"]), (0, 2))   # لا تكرار
+        if not A.USE_PG:
+            self.assertEqual(self.con.execute("PRAGMA foreign_key_check").fetchall(), [])   # PostgreSQL يفرض المفاتيح لحظياً
+        # رقم مشترك بين عضو وموظف: يصله مرة واحدة
+        self.con.execute("UPDATE members SET phone = '967771111001' WHERE id = ?", (ids["A"],))
+        d = self.pv(audiences=["admins"], people=["m:%d" % ids["A"]]); self.assertEqual(d["targets"], 1); self.assertEqual(d["excluded_by_reason"]["duplicate_phone"], 1)
+        self.con.execute("UPDATE members SET phone = ? WHERE id = ?", ("96777000" + str(ord("A")), ids["A"]))
+
+    def test_28_consent_rechecked_when_phone_pulls_and_revoke_cancels_pending(self):
+        self.staff_world(); self.grant("user", T.ab_id); self.grant("official", T.org_ids["both"]); self.grant("official", T.org_ids["adv"]); self.grant("user", T.sup_id)
+        sp = {"audiences": ["admins", "line_supervisors", "management", "committee"]}
+        r = self.ab.post("/api/sms/broadcast", {"text": "فحص السحب", **sp}); self.assertEqual((r.status_code, r.json["queued"]), (201, 4), r.json)
+        # 1) إلغاء عبر الواجهة يلغي المعلّق فوراً
+        c = self.ab.post(f"/api/sms/staff/official/{T.org_ids['adv']}/consent", {"consent": False}); self.assertEqual(c.json["cancelled_pending"], 1)
+        st = {(x["recipient_type"], x["recipient_id"]): (x["status"], x["error_code"]) for x in self.con.execute("SELECT * FROM sms_queue WHERE kind = 'announcement'").fetchall()}
+        self.assertEqual(st[("official", T.org_ids["adv"])], ("failed", "consent_withdrawn")); self.assertEqual(sum(1 for v in st.values() if v[0] == "pending"), 3)
+        # 2) تغييرات تتجاوز الواجهة (سحب مباشر في القاعدة، رقم تغيّر، تعطيل): تُلتقط لحظة السحب
+        self.con.execute("UPDATE staff_sms_consent SET consent = 0 WHERE subject_type = 'user' AND subject_id = ?", (T.sup_id,))
+        self.con.execute("UPDATE officials SET phone = '96777611111' WHERE id = ?", (T.org_ids["both"],))
+        got = Dev(T.tok).post("claim").json["messages"]
+        self.assertEqual(len(got), 1); self.assertEqual(got[0]["to"], "+967771111001")                              # المدير وحده سليم
+        fails = {(x["recipient_type"], x["recipient_id"]): x["error_code"] for x in self.con.execute("SELECT * FROM sms_queue WHERE kind = 'announcement' AND status = 'failed'").fetchall()}
+        self.assertEqual(fails, {("official", T.org_ids["adv"]): "consent_withdrawn", ("user", T.sup_id): "consent_withdrawn", ("official", T.org_ids["both"]): "consent_withdrawn"})
+        # 3) تعطيل موظف بعد الجدولة
+        self.reset_queue(); self.mark_test_ok(); self.con.execute("UPDATE officials SET phone = '96777600001' WHERE id = ?", (T.org_ids["both"],)); self.grant("official", T.org_ids["both"])
+        self.ab.post("/api/sms/broadcast", {"text": "ثانية", "audiences": ["management"]})
+        self.con.execute("UPDATE officials SET active = 0 WHERE id = ?", (T.org_ids["both"],)); self.assertEqual(Dev(T.tok).post("claim").json["messages"], [])
+        self.con.execute("UPDATE officials SET active = 1 WHERE id = ?", (T.org_ids["both"],))
+
+    def test_29_nothing_else_changed(self):
+        self.staff_world()
+        members = [tuple(x) for x in self.con.execute("SELECT id, sms_consent, wa_consent, phone, active FROM members ORDER BY id").fetchall()]
+        cfg = [tuple(x) for x in self.con.execute("SELECT key, value FROM settings WHERE key LIKE 'sms_%' ORDER BY key").fetchall()]
+        dev = [tuple(x) for x in self.con.execute("SELECT id, token_hash, revoked_at FROM sms_devices ORDER BY id").fetchall()]
+        self.grant("user", T.ab_id); self.ab.post(f"/api/sms/staff/user/{T.ab_id}/consent", {"consent": False}); self.grant("official", T.org_ids["both"])
+        self.assertEqual(members, [tuple(x) for x in self.con.execute("SELECT id, sms_consent, wa_consent, phone, active FROM members ORDER BY id").fetchall()])
+        self.assertEqual(cfg, [tuple(x) for x in self.con.execute("SELECT key, value FROM settings WHERE key LIKE 'sms_%' ORDER BY key").fetchall()])
+        self.assertEqual(dev, [tuple(x) for x in self.con.execute("SELECT id, token_hash, revoked_at FROM sms_devices ORDER BY id").fetchall()])
+
+    def test_30_migration_is_additive_and_idempotent(self):
+        if A.USE_PG:
+            self.skipTest("ترحيل SQLite فقط؛ ترحيل PostgreSQL يغطيه init-db على قاعدة جديدة وقديمة في CI")
+        import sqlite3, subprocess, database as D
+        old = subprocess.run(["git", "show", "origin/main:schema.sql"], capture_output=True, text=True, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))).stdout
+        if not old.strip():
+            self.skipTest("لا origin/main")
+        path = pathlib.Path(tempfile.mkdtemp()) / "old.db"; con = sqlite3.connect(path); con.row_factory = sqlite3.Row; con.execute("PRAGMA foreign_keys = ON")
+        con.executescript(old)
+        con.execute("INSERT INTO sms_queue(dedupe_key, kind, phone, body, status, created_at, gateway_id) VALUES ('old:1','manual','967770000001','قديمة','pending','2026-01-01T00:00:00Z','g1')")
+        con.execute("INSERT INTO users(username, full_name, password_hash, role, active, created_at) VALUES ('x','x','h','abbot',1,'2026-01-01T00:00:00Z')") if False else None
+        con.commit()
+        self.assertNotIn("recipient_type", [r[1] for r in con.execute("PRAGMA table_info(sms_queue)")])
+        for _ in range(2):                                                                                         # مرتان: idempotent
+            D.init_schema(con, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        cols = [r[1] for r in con.execute("PRAGMA table_info(sms_queue)")]
+        self.assertIn("recipient_type", cols); self.assertIn("recipient_id", cols)
+        row = con.execute("SELECT dedupe_key, body, status, recipient_type FROM sms_queue").fetchall(); self.assertEqual([tuple(x) for x in row], [("old:1", "قديمة", "pending", None)])   # القديم سليم
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM staff_sms_consent").fetchone()[0], 0)
+        self.assertEqual(con.execute("PRAGMA foreign_key_check").fetchall(), [])
+        con.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

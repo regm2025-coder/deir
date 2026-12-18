@@ -44,6 +44,8 @@ def iso_ms(t): return int(t * 1000)
 class T(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        pl = __import__("pathlib")   # مجلد بيانات خاص بكل ملف: `unittest discover` يشغّل الجميع في عملية واحدة (النسخ الاحتياطي يقرأ DATA_DIR)
+        A.DATA_DIR = pl.Path(tempfile.mkdtemp()); A.DB_PATH = A.DATA_DIR / "deir.db"; A.UPLOAD_DIR = A.DATA_DIR / "uploads"; A.UPLOAD_DIR.mkdir(exist_ok=True)
         A.init_db()
         cls.ab = C(); cls.ab.post("/api/setup", {"username": "abbot", "password": "Abbot#Pass1", "full_name": "مشرف الدير"}); cls.ab.login("abbot", "Abbot#Pass1")
         cls.phones = {}

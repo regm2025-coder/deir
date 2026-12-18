@@ -1253,7 +1253,7 @@ def api_member_update(mid):
                       "phone=?, wa_consent=?, wa_consent_at=?, wa_consent_by=?, wa_withdrawn_at=?, sms_consent=? WHERE id=?",
                       (full_name, nn, region, age, line_id, new_photo or photo, now_iso(), u["id"], phone, *wc, 1 if sms_consent else 0, mid))
             if not sms_consent and old["sms_consent"]:
-                d.execute("UPDATE sms_queue SET status = 'failed', error_code = 'consent_withdrawn', error_msg = ?, finished_at = ? WHERE member_id = ? AND dedupe_key LIKE 'event:%' AND status = 'pending'", ("سُحبت موافقة SMS", now_iso(), mid))
+                d.execute("UPDATE sms_queue SET status = 'failed', error_code = 'consent_withdrawn', error_msg = ?, finished_at = ? WHERE member_id = ? AND status = 'pending'", ("سُحبت موافقة SMS", now_iso(), mid))
             if not wc[0] and old["wa_consent"]:   # سُحبت الموافقة: تُلغى التنبيهات المعلّقة فوراً
                 d.execute("UPDATE wa_deliveries SET status = 'skipped', updated_at = ?, updated_by = ? WHERE member_id = ? AND status IN ('pending','opened','failed')",
                           (now_iso(), u["id"], mid))

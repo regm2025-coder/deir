@@ -31,6 +31,7 @@ def upd(c, mid, **f):
 class T(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        A.DB_PATH = __import__("pathlib").Path(tempfile.mkdtemp()) / "deir.db"   # قاعدة خاصة بكل ملف: `unittest discover` يشغّل الجميع في عملية واحدة
         A.init_db()
         cls.ab = C(); cls.ab.post("/api/setup", {"username": "abbot", "password": "Abbot#Pass1", "full_name": "مشرف الدير"}); cls.ab.login("abbot", "Abbot#Pass1")
         cls.sup = {}; cls.line = {}

@@ -209,6 +209,13 @@ def register(A):
                 for r in cands:
                     if len(out) >= len(mine) + room:
                         break
+                    if r["member_id"]:   # الموافقة تُفحص لحظة السحب أيضاً: من سحبها بعد الجدولة لا تصله رسالة، أيّاً كان مصدر الرسالة
+                        mem = t.execute("SELECT active, sms_consent, phone FROM members WHERE id = ?", (r["member_id"],)).fetchone()
+                        if not mem or not mem["active"] or not mem["sms_consent"] or mem["phone"] != r["phone"]:
+                            if t.execute("UPDATE sms_queue SET status = 'failed', error_code = 'consent_withdrawn', error_msg = ?, finished_at = ? WHERE id = ? AND status = 'pending'",
+                                         ("لا توجد موافقة SMS سارية لهذا العضو", A.now_iso(), r["id"])).rowcount == 1:
+                                log(t, "warn", "consent_withdrawn", r["id"], dev["id"])
+                            continue
                     per = t.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE phone = ? AND (sent_ts >= ? OR status = 'processing')", (r["phone"], t0 - 86400)).fetchone()["n"]
                     if per >= c["per_phone_daily"]:
                         if t.execute("UPDATE sms_queue SET status = 'failed', error_code = 'phone_limit', error_msg = ?, finished_at = ? WHERE id = ? AND status = 'pending'",
@@ -436,7 +443,11 @@ def register(A):
             raise ApiError("الإعلان غير موجود", 404)
         data = A.body()
         override = data.get("text")
-        recips = A.eligible_members(d, a["line_id"])
+        # الموافقة المطلوبة هي موافقة SMS المستقلة (sms_consent) وليست موافقة واتساب؛ وللعضو رقم وهو فعّال
+        sql, ps = ("SELECT id, phone FROM members WHERE active = 1 AND sms_consent = 1 AND phone IS NOT NULL AND phone <> ''", [])
+        if a["line_id"]:
+            sql += " AND line_id = ?"; ps.append(a["line_id"])
+        recips = d.execute(sql + " ORDER BY id", ps).fetchall()
         if len(recips) > MAX_BULK:
             raise ApiError(f"عدد المستلمين {len(recips)} يتجاوز {MAX_BULK} في الدفعة. اختر خطاً محدداً.", 400)
         names = {r["id"]: r["full_name"] for r in d.execute("SELECT id, full_name FROM members WHERE id IN (%s)" % ",".join(str(int(r["id"])) for r in recips)).fetchall()} if recips else {}

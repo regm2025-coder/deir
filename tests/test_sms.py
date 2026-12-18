@@ -1,4 +1,4 @@
-import hashlib, io, os, sys, tempfile, time, unittest
+import hashlib, io, os, pathlib, sys, tempfile, time, unittest
 
 TMP = tempfile.mkdtemp()
 os.environ["DEIR_DATA_DIR"] = TMP
@@ -40,11 +40,17 @@ def png():
 class T(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # قاعدة خاصة بهذا الملف: `unittest discover` يشغّل كل الاختبارات في عملية واحدة بتطبيق واحد، فلا نلوّث غيرنا ولا نتأثر بهم
+        cls._old_db = A.DB_PATH; A.DB_PATH = pathlib.Path(tempfile.mkdtemp()) / "deir.db"
         A.init_db()
         cls.ab = C(); cls.ab.post("/api/setup", {"username": "abbot", "password": "Abbot#Pass1", "full_name": "مشرف الدير"}); cls.ab.login("abbot", "Abbot#Pass1")
         r = cls.ab.post("/api/supervisors", {"phone": "771600001", "password": "Temp#Pass12", "full_name": "مشرف", "line_name": "خط س", "region": "م"}); assert r.status_code == 201, r.json
         cls.sup = C(); cls.sup.login("771600001", "Temp#Pass12"); cls.sup.post("/api/password", {"old_password": "Temp#Pass12", "new_password": "New#Pass1234"})
         cls.con = A.connect()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.con.close(); A.DB_PATH = cls._old_db
 
     def reset_queue(self):
         self.con.execute("DELETE FROM sms_queue"); self.con.execute("DELETE FROM sms_log")
@@ -205,33 +211,81 @@ class T(unittest.TestCase):
         self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE error_code = 'phone_limit'").fetchone()["n"], 1)
         self.settings(batch_max=5)
 
-    def test_10_dedupe_enqueue_consent_and_bulk_gate(self):
+    def mk_member(self, name, phone, sms=False, wa=False):
+        r = self.sup.post("/api/members", data={"full_name": name, "region": "ح", "age": "15", "phone": next_phone(), "photo": (png(), "a.png")}, content_type="multipart/form-data")
+        self.assertEqual(r.status_code, 201, r.json); mid = r.json["member"]["id"]
+        self.con.execute("UPDATE members SET phone = ?, sms_consent = ?, wa_consent = ? WHERE id = ?", (phone, 1 if sms else 0, 1 if wa else 0, mid))
+        return mid
+
+    def test_10_dedupe_enqueue_sms_consent_and_bulk_gate(self):
         self.reset_queue()
         self.settings(enabled=1)
-        # أعضاء: اثنان موافقان وواحد لا
-        mids = []
-        for i, nm in enumerate(("مينا جرجس سمعان", "بيشوي سمير فهمي", "كيرلس ناجي عادل")):
-            r = self.sup.post("/api/members", data={"full_name": nm, "region": "ح", "age": "15", "phone": next_phone(), "photo": (png(), "a.png")}, content_type="multipart/form-data")
-            self.assertEqual(r.status_code, 201, r.json); mids.append(r.json["member"]["id"])
-        for mid, ph, on in ((mids[0], "0771500111", True), (mids[1], "0771500112", True), (mids[2], "0771500113", False)):
-            self.assertEqual(self.sup.put(f"/api/wa/members/{mid}", {"phone": ph, "consent": on}).status_code, 200)
+        # موافقة SMS مستقلة عن واتساب: (sms فقط) ✓، (واتساب فقط) ✗، (لا شيء) ✗
+        m_sms = self.mk_member("مينا جرجس سمعان", "967771500111", sms=True)
+        m_both = self.mk_member("بيشوي سمير فهمي", "967771500112", sms=True, wa=True)
+        self.mk_member("كيرلس ناجي عادل", "967771500113", wa=True)
+        self.mk_member("مرقس فادي ناصر", "967771500114")
         r = self.ab.post("/api/wa/announcements", {"title": "قداس", "event_date": "2026-12-25", "event_time": "07:00", "location": "الكنيسة"}); self.assertEqual(r.status_code, 201, r.json); aid = r.json["id"]
-        # قبل الاختبار والتفعيل: مرفوض
-        r = self.ab.post(f"/api/sms/announcements/{aid}/enqueue", {}); self.assertEqual((r.status_code, r.json["code"]), (409, "bulk_disabled"))
+        r = self.ab.post(f"/api/sms/announcements/{aid}/enqueue", {}); self.assertEqual((r.status_code, r.json["code"]), (409, "bulk_disabled"))   # قبل الاختبار والتفعيل
         self.assertEqual(self.sup.post(f"/api/sms/announcements/{aid}/enqueue", {}).status_code, 403)
-        # اختبار ناجح ثم تفعيل
         q = self.ab.post("/api/sms/test", {"phone": "771234567"}).json["id"]; d = Dev(T.tok)
         m = d.post("claim").json["messages"][0]; d.post("result", {"id": q, "claim_id": m["claim_id"], "outcome": "sent"})
         self.settings(bulk_enabled=1)
-        r = self.ab.post(f"/api/sms/announcements/{aid}/enqueue", {}); self.assertEqual((r.status_code, r.json["queued"]), (201, 2))   # الموافقون فقط
+        r = self.ab.post(f"/api/sms/announcements/{aid}/enqueue", {}); self.assertEqual((r.status_code, r.json["queued"]), (201, 2))   # موافقو SMS فقط
         r = self.ab.post(f"/api/sms/announcements/{aid}/enqueue", {}); self.assertEqual((r.json["queued"], r.json["duplicates_skipped"]), (0, 2))   # لا تكرار
-        rows = self.con.execute("SELECT phone, body FROM sms_queue WHERE kind = 'announcement' ORDER BY id").fetchall()
+        rows = self.con.execute("SELECT phone, body, member_id FROM sms_queue WHERE kind = 'announcement' ORDER BY id").fetchall()
         self.assertEqual(sorted(x["phone"] for x in rows), ["967771500111", "967771500112"])
         self.assertTrue(any("مينا" in x["body"] for x in rows)); self.assertNotIn("{الاسم}", " ".join(x["body"] for x in rows))
-        # سحب الموافقة بعد الجدولة لا يوقف ما جُدوِل؛ لكن إعادة الجدولة لا تُضيفه (غير مؤهل)
         self.assertEqual(self.ab.post(f"/api/sms/announcements/{aid}/enqueue", {"text": "ي" * 600}).status_code, 400)
-        # الإعلان لا يتغير وحالة نظام واتساب الحالي سليمة
-        self.assertEqual(self.ab.get(f"/api/wa/announcements/{aid}").status_code, 200)
+        # سحب الموافقة بعد الجدولة: لا تخرج الرسالة (فحص لحظة السحب) حتى لو لم يُلغها أحد
+        self.con.execute("UPDATE members SET sms_consent = 0 WHERE id = ?", (m_sms,))
+        got = d.post("claim").json["messages"]
+        self.assertEqual([x["to"] for x in got], ["+967771500112"])
+        self.assertEqual(self.con.execute("SELECT error_code FROM sms_queue WHERE member_id = ?", (m_sms,)).fetchone()["error_code"], "consent_withdrawn")
+        # تعطيل العضو أو تغيير رقمه بعد الجدولة يمنع الإرسال لرقم قديم
+        self.con.execute("UPDATE sms_queue SET status = 'pending', claim_id = NULL WHERE member_id = ?", (m_both,))
+        self.con.execute("UPDATE members SET phone = '967771599999' WHERE id = ?", (m_both,))
+        self.assertEqual(d.post("claim").json["messages"], [])
+        self.assertEqual(self.ab.get(f"/api/wa/announcements/{aid}").status_code, 200)          # واتساب الحالي سليم
+
+    def test_10b_member_api_stores_sms_consent_and_withdrawal_cancels_pending(self):
+        self.reset_queue(); self.settings(enabled=1)
+        r = self.sup.post("/api/members", data={"full_name": "ماركو يوسف رزق", "region": "ح", "age": "15", "phone": "0771777001", "sms_consent": "1", "photo": (png(), "a.png")}, content_type="multipart/form-data")
+        self.assertEqual(r.status_code, 201, r.json); mid = r.json["member"]["id"]
+        self.assertTrue(r.json["member"]["sms_consent"]); self.assertFalse(r.json["member"]["wa_consent"])          # مستقلتان
+        self.assertEqual(self.con.execute("SELECT sms_consent, wa_consent FROM members WHERE id = ?", (mid,)).fetchone()["sms_consent"], 1)
+        r = self.sup.post("/api/members", data={"full_name": "يوحنا سامي لبيب", "region": "ح", "age": "15", "sms_consent": "1", "photo": (png(), "a.png")}, content_type="multipart/form-data")
+        self.assertEqual(r.status_code, 400)                                                                      # الرقم مطلوب للتسجيل
+        self.enqueue_raw("967771777001", key="ann:9:m:%d" % mid); self.con.execute("UPDATE sms_queue SET member_id = ? WHERE dedupe_key LIKE 'ann:9:%'", (mid,))
+        r = self.sup.r("put", f"/api/members/{mid}", data={"full_name": "ماركو يوسف رزق", "region": "ح", "age": "15", "phone": "0771777001", "sms_consent": "0"}, content_type="multipart/form-data")
+        self.assertEqual(r.status_code, 200, r.json)
+        self.assertEqual(self.con.execute("SELECT status, error_code FROM sms_queue WHERE member_id = ?", (mid,)).fetchone()["error_code"], "consent_withdrawn")   # أُلغيت المعلّقة فوراً
+
+    def test_10c_event_reminder_24h_once_only_with_sms_consent_after_test(self):
+        import datetime as dt
+        self.reset_queue(); self.settings(enabled=1, bulk_enabled=0)
+        self.con.execute("DELETE FROM sms_queue"); self.con.execute("UPDATE members SET sms_consent = 0")
+        ok = self.mk_member("إبرام وديع صموئيل", "967771800001", sms=True); self.mk_member("لوقا هاني ميخائيل", "967771800002", wa=True)
+        tz = getattr(A, "LOCAL_TZ", __import__("zoneinfo").ZoneInfo("Asia/Aden")); soon = dt.datetime.now(tz) + dt.timedelta(hours=10)
+        self.con.execute("UPDATE events SET event_date = ?, event_time = ?, is_open = 1, reminder_message = ? WHERE id = 1",
+                         (soon.date().isoformat(), soon.strftime("%H:%M"), "تذكير {name}: [اسم المناسبة] يوم [التاريخ] الساعة [الوقت]"))
+        d = Dev(T.tok)
+        self.assertEqual(d.post("claim").json["messages"], [])                                                 # الجماعي غير مفعّل ⇒ لا تذكيرات
+        self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM sms_queue").fetchone()["n"], 0)
+        q = self.ab.post("/api/sms/test", {"phone": "771234567"}).json["id"]; m = d.post("claim").json["messages"][0]
+        d.post("result", {"id": q, "claim_id": m["claim_id"], "outcome": "sent"}); self.settings(bulk_enabled=1)
+        got = d.post("claim").json["messages"]
+        self.assertEqual([x["to"] for x in got], ["+967771800001"])                                            # موافق SMS فقط
+        self.assertIn("إبرام", got[0]["text"]); self.assertNotIn("[", got[0]["text"]); self.assertIn(soon.date().isoformat(), got[0]["text"])
+        d.post("result", {"id": got[0]["id"], "claim_id": got[0]["claim_id"], "outcome": "sent"})
+        for _ in range(3): d.post("claim")
+        self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE dedupe_key LIKE 'event:%'").fetchone()["n"], 1)   # تذكير واحد لا يتكرر
+        # خارج نافذة الـ24 ساعة: لا شيء
+        far = dt.datetime.now(tz) + dt.timedelta(days=5)
+        self.con.execute("DELETE FROM sms_queue WHERE dedupe_key LIKE 'event:%'")
+        self.con.execute("UPDATE events SET event_date = ?, event_time = ? WHERE id = 1", (far.date().isoformat(), far.strftime("%H:%M")))
+        d.post("claim"); self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE dedupe_key LIKE 'event:%'").fetchone()["n"], 0)
+        self.con.execute("UPDATE events SET event_date = NULL, event_time = '' WHERE id = 1")
 
     def test_11_cancel_and_status_masks_numbers_and_logs_errors(self):
         self.reset_queue(); self.settings(enabled=1)

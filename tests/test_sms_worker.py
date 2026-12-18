@@ -1,5 +1,5 @@
 """عامل Termux الحقيقي ضد خادم الدير الحقيقي (خيط محلي) وبوابة SMS وهمية على 127.0.0.1: يختبر منع التكرار وكل مسارات الفشل."""
-import json, os, sys, tempfile, threading, unittest
+import json, os, pathlib, sys, tempfile, threading, unittest
 from base64 import b64encode
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -58,6 +58,7 @@ class C:
 class T(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._old_db = A.DB_PATH; A.DB_PATH = pathlib.Path(tempfile.mkdtemp()) / "deir.db"   # قاعدة خاصة (unittest discover عملية واحدة)
         A.init_db()
         cls.ab = C(); cls.ab.post("/api/setup", {"username": "abbot", "password": "Abbot#Pass1", "full_name": "مشرف الدير"}); cls.ab.login("abbot", "Abbot#Pass1")
         cls.ab.post("/api/sms/settings", {"enabled": 1, "batch_max": 5})
@@ -67,7 +68,7 @@ class T(unittest.TestCase):
         cls.con = A.connect(); cls.gw = Gateway()
 
     @classmethod
-    def tearDownClass(cls): cls.srv.shutdown()
+    def tearDownClass(cls): cls.srv.shutdown(); cls.srv.server_close(); cls.con.close(); A.DB_PATH = cls._old_db
 
     def setUp(self):
         self.con.execute("DELETE FROM sms_queue"); self.gw.posts.clear(); self.gw.gets.clear(); self.gw.known.clear(); self.gw.mode = "ok"; self.gw.get_mode = "auto"

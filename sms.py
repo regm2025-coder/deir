@@ -156,7 +156,41 @@ def register(A):
                                 ("انتهت مهلة المعالجة دون نتيجة؛ قد تكون الرسالة أُرسلت. راجعها قبل إعادتها.", A.now_iso(), r["id"], t0))
                 if cur.rowcount == 1:
                     log(t, "error", "lease_expired", r["id"], dev["id"])
-            # (2) ما هو محجوز لهذا الجهاز أصلاً (استئناف)
+            # (2) إنشاء تذكيرات المناسبات المستحقة (مرة واحدة قبل الموعد بـ24 ساعة، بتوقيت عدن).
+            # لا يُنشأ الطابور إلا بعد نجاح اختبار SMS وتفعيل الإرسال الجماعي صراحةً.
+            if c["bulk_enabled"] and test_ok(t):
+                import datetime as _dt
+                from zoneinfo import ZoneInfo as _ZoneInfo
+                tz = getattr(A, "LOCAL_TZ", _ZoneInfo("Asia/Aden"))
+                for ev in t.execute("SELECT * FROM events WHERE is_open = 1 AND event_date IS NOT NULL AND event_date <> '' AND event_time IS NOT NULL AND event_time <> ''").fetchall():
+                    try:
+                        starts = _dt.datetime.combine(_dt.date.fromisoformat(ev["event_date"]), _dt.time.fromisoformat(ev["event_time"])).replace(tzinfo=tz)
+                    except (TypeError, ValueError):
+                        log(t, "warn", "event_reminder_invalid_time", detail=str(ev["id"]))
+                        continue
+                    due = int((starts - _dt.timedelta(hours=24)).timestamp())
+                    if not (due <= t0 < int(starts.timestamp())):
+                        continue
+                    people = t.execute("SELECT id, full_name, phone FROM members WHERE active = 1 AND sms_consent = 1 AND phone IS NOT NULL AND phone <> '' ORDER BY id LIMIT ?", (MAX_BULK + 1,)).fetchall()
+                    if len(people) > MAX_BULK:
+                        log(t, "warn", "event_reminder_over_limit", detail=str(ev["id"]))
+                        continue
+                    day = ev["event_date"]
+                    clock = ev["event_time"]
+                    template = ev["reminder_message"] or "تذكير من لجنة الدير: نذكّركم بموعد [اسم المناسبة] يوم [التاريخ] الساعة [الوقت]. نرجو الالتزام بالحضور في الموعد. نسعد بمشاركتكم."
+                    for person in people:
+                        body_text = template.replace("[اسم المناسبة]", ev["name"]).replace("[التاريخ]", day).replace("[الوقت]", clock)
+                        body_text = body_text.replace("{name}", person["full_name"])
+                        try:
+                            body_text = sms_text(body_text, c["max_len"])
+                        except ApiError:
+                            log(t, "warn", "event_reminder_invalid_message", detail=str(ev["id"]))
+                            break
+                        t.execute("INSERT INTO sms_queue(dedupe_key, kind, phone, body, member_id, status, created_at, created_by, gateway_id) "
+                                  "VALUES (?, 'announcement', ?, ?, ?, 'pending', ?, NULL, ?) ON CONFLICT(dedupe_key) DO NOTHING",
+                                  (f"event:{ev['id']}:m:{person['id']}:reminder24h", person["phone"], body_text,
+                                   person["id"], A.now_iso(), "event-" + str(ev["id"]) + "-" + str(person["id"])))
+            # (3) ما هو محجوز لهذا الجهاز أصلاً (استئناف)
             mine = t.execute("SELECT * FROM sms_queue WHERE status = 'processing' AND device_id = ? AND lease_until >= ? ORDER BY id", (dev["id"], t0)).fetchall()
             out = [msg_out(r, True) for r in mine]
             # (3) الحصة المتبقية

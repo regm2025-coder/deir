@@ -429,6 +429,124 @@ class T(unittest.TestCase):
             an = C(); self.assertEqual((an.get(u) if m == "get" else an.post(u, js)).status_code, 401, u)
             self.assertEqual((A.app.test_client().get(u, headers={"Authorization": "Bearer " + T.tok}) if m == "get" else A.app.test_client().post(u, json=js, headers={"Authorization": "Bearer " + T.tok})).status_code, (401, 403)[m == "post"], u)   # رمز الجهاز لا يفتح الإدارة (POST بلا CSRF يُرفض 403، وGET بلا جلسة 401)
 
+    # ---------------------------------------------------------------- فئات وخطوط وأشخاص في الرسالة الجماعية
+    def aud_world(self):
+        """يضيف موظفين: مسؤول في إدارة الدير والمجلس الاستشاري معاً (تداخل)، ومسؤول استشاري فقط، ومسؤول معطّل. تُعاد تهيئتها كل مرة."""
+        ids = self.bc_world(); self.mark_test_ok(); self.settings(enabled=1, bulk_enabled=1, hourly_limit=30, daily_limit=200, batch_max=5)
+        c = self.con
+        for code, title, dept in (("t_gen", "منصب إدارة", "general"), ("t_adv", "منصب لجنة", "advisory"), ("t_lines", "منصب خطوط", "lines")):
+            if not c.execute("SELECT 1 FROM org_positions WHERE code = ?", (code,)).fetchone():
+                c.execute("INSERT INTO org_positions(code, title, department, sort_order) VALUES (?,?,?,99)", (code, title, dept))
+        pid = {r["code"]: r["id"] for r in c.execute("SELECT id, code FROM org_positions WHERE code LIKE 't\\_%' ESCAPE '\\'").fetchall()}
+        if not getattr(T, "org_ids", None):
+            T.org_ids = {}
+            for k, (name, phone) in {"both": ("مسؤول مشترك الفئتين", "96777600001"), "adv": ("مسؤول لجنة فقط", "96777600002"), "off": ("مسؤول معطّل", "96777600003"), "lin": ("مسؤول خطوط", "96777600004")}.items():
+                T.org_ids[k] = c.execute("INSERT INTO officials(full_name, phone, active) VALUES (?,?,1)", (name, phone)).lastrowid
+            for o, ps in (("both", ("t_gen", "t_adv")), ("adv", ("t_adv",)), ("off", ("t_gen",)), ("lin", ("t_lines",))):
+                for p in ps:
+                    c.execute("INSERT INTO official_positions(official_id, position_id) VALUES (?,?)", (T.org_ids[o], pid[p]))
+        c.execute("UPDATE officials SET active = CASE WHEN id = ? THEN 0 ELSE 1 END WHERE id IN (%s)" % ",".join(str(i) for i in T.org_ids.values()), (T.org_ids["off"],))
+        return ids
+
+    def pv(self, **spec):
+        r = self.ab.post("/api/sms/broadcast/preview", {"text": spec.pop("text", "إعلان فئات"), **spec}); self.assertEqual(r.status_code, 200, r.json); return r.json
+
+    def test_19_roles_are_the_real_ones_and_staff_never_receive(self):
+        ids = self.aud_world()
+        roles = {r["role"] for r in self.con.execute("SELECT DISTINCT role FROM users").fetchall()}
+        self.assertTrue(roles <= {"abbot", "line_supervisor", "official"}, roles)                        # لا أدوار غير الثلاثة الفعلية
+        p = self.pv(audiences=["admins", "line_supervisors", "management", "committee"])
+        self.assertEqual(p["targets"], 0)                                                               # لا سجل موافقة SMS للموظفين ⇒ لا يُرسل لهم
+        self.assertFalse(p["can_send"]); self.assertEqual(p["blocked_code"], "no_recipients")
+        self.assertGreaterEqual(p["excluded_by_reason"]["no_consent"], 4)
+        names = {x["name"] for x in p["excluded"]}
+        self.assertIn("مسؤول مشترك الفئتين", names); self.assertIn("مسؤول لجنة فقط", names)
+        self.assertNotIn("مسؤول خطوط", names)                                                            # قسم الخطوط ليس من الفئتين
+        self.assertIn("مسؤول معطّل", {x["name"] for x in p["excluded"] if x["reason"] == "inactive"})
+        self.assertEqual(self.ab.post("/api/sms/broadcast", {"text": "x", "audiences": ["management", "committee"]}).status_code, 400)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE kind = 'announcement'").fetchone()["n"], 0)
+        # حتى لو اختير الموظف بالاسم أو مُنح رقماً: لا إرسال
+        r = self.ab.post("/api/sms/broadcast", {"text": "x", "people": ["o:%d" % T.org_ids["both"]]}); self.assertEqual(r.status_code, 400)
+        # الحسابات: abbot و line_supervisor
+        adm = self.pv(audiences=["admins"]); self.assertEqual(adm["by_audience"], {"المدراء": self.con.execute("SELECT COUNT(*) AS n FROM users WHERE role = 'abbot'").fetchone()["n"]})
+        ls = self.pv(audiences=["line_supervisors"]); self.assertEqual(ls["by_audience"]["مشرفو الخطوط"], self.con.execute("SELECT COUNT(*) AS n FROM users WHERE role = 'line_supervisor'").fetchone()["n"])
+
+    def test_20_multiple_lines_members_audience_and_name_selection(self):
+        ids = self.aud_world()
+        self.assertEqual(self.pv(audiences=["members"])["targets"], 3)
+        self.assertEqual(self.pv(audiences=["members"], line_ids=[T.line1, T.other_line])["targets"], 3)
+        self.assertEqual(self.pv(audiences=["members"], line_ids=[T.other_line])["targets"], 1)
+        self.assertEqual(self.pv(line_ids=[T.line1])["targets"], 2)                                      # خطوط بلا فئة «الأعضاء» تضيف أعضاءها
+        self.assertEqual(self.pv(audiences=[], line_ids=[], people=[])["targets"], 0)                    # لا اختيار = لا مستلمين (ليس «الكل»)
+        p = self.pv(people=["m:%d" % ids["A"], "m:%d" % ids["F"]]); self.assertEqual(p["targets"], 2)
+        self.assertEqual(sorted(x["name"][:5] for x in p["sample"]), ["عضو A", "عضو F"])
+        # محدَّد بالاسم لكن بلا موافقة/رقم/معطّل: يظهر مستبعَداً بسببه
+        q = self.pv(people=["m:%d" % ids[k] for k in "ACDE"])
+        self.assertEqual(q["targets"], 1)
+        self.assertEqual({x["name"][:5]: x["reason"] for x in q["excluded"]}, {"عضو C": "no_phone", "عضو D": "no_consent", "عضو E": "inactive"})
+        # السلوك القديم محفوظ: line_id وحده، وبلا حقول جديدة = كل الأعضاء
+        self.assertEqual(self.ab.post("/api/sms/broadcast/preview", {"text": "x", "line_id": T.other_line}).json["targets"], 1)
+        self.assertEqual(self.ab.post("/api/sms/broadcast/preview", {"text": "x"}).json["targets"], 3)
+        # بحث بالاسم
+        s = self.ab.get("/api/sms/broadcast/people?q=" + "عضو A").json["items"]
+        self.assertTrue(any(x["key"] == "m:%d" % ids["A"] and x["consent"] and x["type"] == "عضو" for x in s)); self.assertNotIn("96777190001", str(s))
+        self.assertEqual(self.ab.get("/api/sms/broadcast/people?q=ع").json["items"], [])
+        st = self.ab.get("/api/sms/broadcast/people?q=" + "مسؤول لجنة").json["items"]; self.assertTrue(any(x["type"] == "مسؤول" and not x["consent"] for x in st))
+
+    def test_21_overlapping_recipients_are_merged_and_queued_once(self):
+        ids = self.aud_world()
+        sp = {"audiences": ["members", "management", "committee"], "line_ids": [T.line1], "people": ["m:%d" % ids["A"], "m:%d" % ids["B"], "o:%d" % T.org_ids["both"], "o:%d" % T.org_ids["both"]]}
+        p = self.pv(**sp)
+        self.assertEqual(p["targets"], 2)                                                                # A وB مرة واحدة ولو ذُكرا في «الأعضاء» والخط والاسم
+        self.assertEqual(p["unique_people"], self.con.execute("SELECT COUNT(*) AS n FROM members WHERE line_id = ?", (T.line1,)).fetchone()["n"] + self.con.execute("SELECT COUNT(DISTINCT op.official_id) AS n FROM official_positions op JOIN org_positions p ON p.id = op.position_id WHERE p.department IN ('general','advisory')").fetchone()["n"])   # أعضاء الخط + مسؤولو القسمين مرة واحدة لكل شخص
+        both = [x for x in p["excluded"] if x["name"] == "مسؤول مشترك الفئتين"]
+        self.assertEqual(len(both), 1); self.assertEqual(sorted(both[0]["cats"]), sorted(["إدارة الدير", "لجنة الدير", "محدَّد بالاسم"]))   # ظهر مرة واحدة بكل فئاته
+        self.assertGreaterEqual(p["duplicates_merged"], 4)
+        a = [x for x in p["sample"] if x["name"].startswith("عضو A")][0]; self.assertEqual(sorted(a["cats"]), sorted(["الأعضاء", "محدَّد بالاسم"]))
+        r = self.ab.post("/api/sms/broadcast", {"text": "رسالة التداخل", "expected": p["targets"], **sp}); self.assertEqual((r.status_code, r.json["targets"], r.json["queued"]), (201, 2, 2), r.json)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE kind = 'announcement'").fetchone()["n"], 2)
+        # اختيار مختلف بنفس النص يتقاطع مع من أُرسل لهم: لا تكرار للعضو نفسه
+        r2 = self.ab.post("/api/sms/broadcast", {"text": "رسالة التداخل", "audiences": ["members"]}); self.assertEqual((r2.json["queued"], r2.json["duplicates_skipped"]), (1, 2))
+        self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE kind = 'announcement' AND member_id IN (%s)" % ",".join(str(ids[k]) for k in "AB")).fetchone()["n"], 2)
+        keys = [x["dedupe_key"] for x in self.con.execute("SELECT dedupe_key FROM sms_queue WHERE kind = 'announcement'").fetchall()]; self.assertEqual(len(keys), len(set(keys)))
+        phones = {x["phone"] for x in self.con.execute("SELECT phone FROM sms_queue WHERE kind = 'announcement'").fetchall()}
+        self.assertFalse(phones & {"96777600001", "96777600002"})                                        # لا أرقام موظفين في الطابور
+
+    def test_22_consent_and_limits_still_enforced_with_selections(self):
+        ids = self.aud_world()
+        sp = {"audiences": ["members"], "line_ids": [T.line1, T.other_line]}
+        p = self.pv(**sp); self.assertEqual(p["targets"], 3)
+        self.con.execute("UPDATE members SET sms_consent = 0 WHERE id = ?", (ids["B"],))                  # سُحبت الموافقة بعد المعاينة
+        r = self.ab.post("/api/sms/broadcast", {"text": "فئات", "expected": 3, **sp}); self.assertEqual((r.status_code, r.json["code"]), (409, "recipients_changed"))
+        self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE kind = 'announcement'").fetchone()["n"], 0)
+        r = self.ab.post("/api/sms/broadcast", {"text": "فئات", "expected": 2, **sp}); self.assertEqual((r.status_code, r.json["queued"]), (201, 2))
+        self.assertNotIn(ids["B"], [x["member_id"] for x in self.con.execute("SELECT member_id FROM sms_queue WHERE kind = 'announcement'").fetchall()])
+        # الحدود والبوابات نفسها: السعة، الحد الأقصى، تعطيل الجماعي
+        self.settings(hourly_limit=2, daily_limit=2)
+        r = self.ab.post("/api/sms/broadcast", {"text": "نص ثانٍ", "audiences": ["members"]}); self.assertEqual((r.status_code, r.json["code"]), (409, "over_capacity"))
+        self.settings(hourly_limit=30, daily_limit=200)
+        import sms as S
+        old = S.MAX_BULK; S.MAX_BULK = 1
+        try:
+            self.assertEqual(self.ab.post("/api/sms/broadcast", {"text": "نص ثالث", "audiences": ["members"]}).json["code"], "over_limit")
+        finally: S.MAX_BULK = old
+        self.settings(bulk_enabled=0)
+        r = self.ab.post("/api/sms/broadcast", {"text": "نص رابع", "audiences": ["members"]}); self.assertEqual((r.status_code, r.json["code"]), (409, "bulk_disabled"))
+        self.settings(bulk_enabled=1)
+        # لحظة السحب: موافقة مسحوبة بعد الجدولة لا تُرسل
+        self.reset_queue(); self.mark_test_ok(); r = self.ab.post("/api/sms/broadcast", {"text": "سحب", **sp}); self.assertEqual(r.status_code, 201, r.json); self.con.execute("UPDATE members SET sms_consent = 0 WHERE id = ?", (ids["A"],))
+        got = Dev(T.tok).post("claim").json["messages"]; self.assertEqual(len(got), 1)                    # F فقط (A سُحبت وB بلا موافقة أصلاً)
+
+    def test_23_selection_validation_and_permissions(self):
+        self.aud_world()
+        for bad in ({"audiences": ["everyone"]}, {"audiences": "members"}, {"people": ["x:1"]}, {"people": ["m:1; DROP"]}, {"line_ids": ["a"]}, {"people": ["m:%d" % i for i in range(1, 400)]}, {"line_ids": list(range(1, 100))}):
+            self.assertEqual(self.ab.post("/api/sms/broadcast/preview", {"text": "x", **bad}).status_code, 400, bad)
+        for m, u, js in (("get", "/api/sms/broadcast/people?q=عضو", None), ("post", "/api/sms/broadcast/preview", {"text": "x", "audiences": ["members"]}), ("post", "/api/sms/broadcast", {"text": "x", "audiences": ["members"]})):
+            self.assertEqual((self.sup.get(u) if m == "get" else self.sup.post(u, js)).status_code, 403, u)
+            an = C(); self.assertEqual((an.get(u) if m == "get" else an.post(u, js)).status_code, 401, u)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE kind = 'announcement'").fetchone()["n"], 0)
+        self.assertEqual(self.status()["config"]["bulk_enabled"], 1)                                      # لم يُغيَّر أي إعداد
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -6,6 +6,8 @@
   const ST = { pending: ["بانتظار الهاتف", "warn"], processing: ["قيد الإرسال", "warn"], sent: ["أُرسلت", "ok"], failed: ["فشلت", "err"] };
   const KIND = { test: "اختبار", manual: "يدوية", announcement: "إعلان" };
 
+  const BC = { text: "", line: "", pv: null };   // نص الرسالة الجماعية والمعاينة تبقى عند تحديث الصفحة
+
   App.route("/sms", async (view) => {
     App.setTitle("رسائل SMS");
     view.innerHTML = html`<div class="page-head"><div><h1>رسائل SMS</h1><p>طابور الرسائل. يسحبها هاتف الدير ويرسلها عبر شريحته. هذه الصفحة تحتاج اتصالاً بالإنترنت.</p></div><button class="btn ghost" id="rf">${icon("refresh")} تحديث</button></div><div id="sb"><div class="loading"><span class="spinner"></span></div></div>`.s;
@@ -15,6 +17,9 @@
       try { s = await api("/sms/status"); }
       catch (e) { $("#sb").innerHTML = html`<div class="empty"><p>${e.network ? "هذه الصفحة تتطلب الاتصال بالإنترنت." : e.message}</p></div>`.s; return; }
       const c = s.config, on = !!c.enabled, bulk = !!c.bulk_enabled;
+      let lines = [];
+      try { lines = await App.lines(); } catch { lines = []; }
+      const gate = !on ? "الإرسال العام متوقف." : !bulk ? "الإرسال الجماعي متوقف." : !s.test_ok ? "لم تنجح رسالة اختبار بعد." : "";
       $("#sb").innerHTML = html`
         <section class="card" style="margin-bottom:1rem"><div class="card-head"><h3>الحالة والحدود</h3></div>
           <div class="row" style="flex-wrap:wrap;gap:.5rem;margin-bottom:.75rem">
@@ -38,12 +43,53 @@
           <form id="tf" class="row" style="gap:.5rem;flex-wrap:wrap;align-items:flex-end"><div class="field"><label>رقم الجوال</label><input class="input" name="phone" inputmode="tel" dir="ltr" placeholder="777123456" required></div>
             <button class="btn" type="submit" ${on && s.devices.some((d) => d.active) ? "" : "disabled"}>إرسال اختبار</button></form>
           <p class="hint">يلزم تفعيل الإرسال وجهاز واحد على الأقل. الحد 5 رسائل اختبار يومياً.</p></section>
+        <section class="card" style="margin-bottom:1rem"><div class="card-head"><h3>رسالة جماعية</h3></div>
+          <div class="stack" style="max-width:640px">
+            ${gate ? html`<p class="hint" style="color:var(--danger,#b3261e)">لا يمكن الإرسال الآن: ${gate}</p>` : ""}
+            <div class="field"><label>نص الرسالة (يمكن استخدام {الاسم} للاسم الأول)</label><textarea class="input" id="bc-text" rows="4" maxlength="900">${BC.text}</textarea><div class="hint" id="bc-cnt"></div></div>
+            <div class="field"><label>الخط (اختياري)</label><select class="select" id="bc-line"><option value="">كل الخطوط</option>${lines.map((l) => html`<option value="${l.id}" ${String(l.id) === BC.line ? "selected" : ""}>${l.name}</option>`)}</select></div>
+            <div class="row" style="gap:.5rem;flex-wrap:wrap"><button class="btn ghost" id="bc-prev">معاينة المستلمين</button><button class="btn" id="bc-send" disabled>إرسال الرسالة الجماعية</button></div>
+            <div id="bc-out"></div>
+            <p class="hint">تُضاف الرسائل إلى الطابور فقط، ويرسلها الهاتف على دفعات ضمن حدود الساعة واليوم. لا تُرسَل إلا لعضو فعّال له رقم وموافقة SMS سارية (تُفحص لحظة الإرسال أيضاً). النص نفسه لا يُرسل لنفس العضو مرتين في اليوم.</p>
+          </div>
+          ${s.broadcasts && s.broadcasts.length ? html`<div class="table-wrap" style="margin-top:1rem"><table class="t"><thead><tr><th>الرسالة</th><th>المستلمون</th><th>بانتظار</th><th>أُرسلت</th><th>فشلت</th><th>الوقت</th></tr></thead><tbody>${s.broadcasts.map((b) => html`<tr><td class="small" dir="auto">${b.preview}</td><td>${b.total}</td><td>${b.counts.pending + b.counts.processing}</td><td>${b.counts.sent}</td>
+            <td>${b.counts.failed}${Object.keys(b.errors).length ? html` <span class="small muted">(${Object.entries(b.errors).map(([k, v]) => k + " " + v).join("، ")})</span>` : ""}</td><td class="small">${App.fmtTime(b.created_at)}</td></tr>`)}</tbody></table></div>` : ""}</section>
         <section class="card" style="margin-bottom:1rem"><div class="card-head"><h3>آخر الرسائل</h3></div>
           ${s.items.length ? html`<div class="table-wrap"><table class="t"><thead><tr><th>#</th><th>النوع</th><th>إلى</th><th>الحالة</th><th>المحاولات</th><th>ملاحظة</th><th></th></tr></thead><tbody>${s.items.map((i) => html`<tr><td>${i.id}</td><td>${KIND[i.kind] || i.kind}</td><td class="num" dir="ltr">${i.to}</td>
             <td><span class="badge ${ST[i.status] ? ST[i.status][1] : "gray"}">${ST[i.status] ? ST[i.status][0] : i.status}</span>${i.needs_review ? html` <span class="badge err">راجع قبل الإعادة</span>` : ""}</td><td>${i.attempts}</td><td class="small muted">${i.error_msg || i.error_code || ""}</td>
             <td>${i.status === "failed" ? html`<button class="btn sm ghost" data-retry="${i.id}" data-risk="${i.needs_review ? 1 : 0}">إعادة</button>` : i.status === "pending" ? html`<button class="btn sm ghost" data-cancel="${i.id}">إلغاء</button>` : ""}</td></tr>`)}</tbody></table></div>` : html`<p class="muted">لا رسائل بعد.</p>`}</section>
         <section class="card"><div class="card-head"><h3>سجل الأحداث والأخطاء</h3></div>
           ${s.log.length ? html`<ul class="oplist">${s.log.map((l) => html`<li class="op ${l.level === "error" ? "failed" : ""}"><div><b>${l.event}</b> <span class="small muted">${App.fmtTime(l.ts)}${l.queue_id ? " · رسالة " + l.queue_id : ""}</span><div class="small">${l.detail}</div></div></li>`)}</ul>` : html`<p class="muted">لا أحداث.</p>`}</section>`.s;
+      const bt = $("#bc-text"), bl = $("#bc-line"), bs = $("#bc-send"), out = $("#bc-out");
+      const cnt = () => { const n = bt.value.length; $("#bc-cnt").textContent = n ? `${n} حرفاً — ${n <= 70 ? 1 : Math.ceil(n / 67)} جزء للرسالة الواحدة` : ""; };
+      const stale = () => { BC.pv = null; bs.disabled = true; out.innerHTML = ""; };
+      const showPv = (pv) => {
+        out.innerHTML = html`<div class="card" style="padding:.75rem"><p><b>${pv.targets}</b> عضو مستهدف (من ${pv.active_members} فعّال: ${pv.excluded_no_phone} بلا رقم، ${pv.excluded_no_consent} بلا موافقة SMS).${pv.already_queued ? html` منهم <b>${pv.already_queued}</b> أُضيفت لهم هذه الرسالة اليوم.` : ""}</p>
+          <p class="small muted">الجديد: ${pv.new} · السعة المتاحة اليوم: ${pv.capacity} · ${pv.chars} حرفاً (${pv.segments_each} جزء للرسالة)${pv.hours_estimate ? ` · الإرسال يستغرق نحو ${pv.hours_estimate} ساعة` : ""}</p>
+          ${pv.blocked_reason ? html`<p style="color:var(--danger,#b3261e)">${pv.blocked_reason}</p>` : ""}
+          ${pv.sample.length ? html`<div class="table-wrap" style="max-height:260px;overflow:auto"><table class="t"><thead><tr><th>الاسم</th><th>الجوال</th><th>الخط</th></tr></thead><tbody>${pv.sample.map((x) => html`<tr><td>${x.name}</td><td dir="ltr" class="num">${x.phone}</td><td>${x.line}</td></tr>`)}</tbody></table></div>${pv.targets > pv.sample.length ? html`<p class="small muted">… و${pv.targets - pv.sample.length} آخرون</p>` : ""}` : ""}</div>`.s;
+        bs.disabled = !pv.can_send;
+      };
+      bt.value = BC.text; cnt();
+      bt.oninput = () => { BC.text = bt.value; cnt(); stale(); };
+      bl.onchange = () => { BC.line = bl.value; stale(); };
+      if (BC.pv) showPv(BC.pv);
+      $("#bc-prev").onclick = (e) => busy(e.currentTarget, async () => {
+        try { BC.pv = await api("/sms/broadcast/preview", { method: "POST", body: { text: bt.value, line_id: bl.value || null } }); showPv(BC.pv); }
+        catch (er) { out.innerHTML = html`<p style="color:var(--danger,#b3261e)">${er.message}</p>`.s; }
+      });
+      bs.onclick = async (e) => {
+        const pv = BC.pv; if (!pv || !pv.can_send) return;
+        if (!confirm(`سيُضاف ${pv.new} رسالة إلى الطابور ويرسلها الهاتف على دفعات. هل تريد المتابعة؟`)) return;
+        await busy(bs, async () => {   // busy يعطّل الزر أثناء التنفيذ فيمنع الضغط المكرر؛ والخادم يمنع التكرار أيضاً
+          try {
+            const r = await api("/sms/broadcast", { method: "POST", body: { text: bt.value, line_id: bl.value || null } });
+            toast(`أُضيفت ${r.queued} رسالة إلى الطابور${r.duplicates_skipped ? `، وتُخطّيت ${r.duplicates_skipped} مكررة` : ""}`);
+            BC.pv = null; await load();
+          } catch (er) { toast(er.message, "err"); stale(); }
+        });
+        bs.disabled = !(BC.pv && BC.pv.can_send);   // busy يُعيد تفعيل الزر دائماً؛ نعيده إلى حالته الصحيحة
+      };
       const save = async (body, ok) => { try { await api("/sms/settings", { method: "POST", body }); toast(ok); load(); } catch (e) { toast(e.message, "err"); } };
       $("#t-on").onclick = () => save({ enabled: on ? 0 : 1 }, on ? "تم الإيقاف" : "تم التفعيل");
       $("#t-bulk").onclick = () => save({ bulk_enabled: bulk ? 0 : 1 }, bulk ? "تم إيقاف الجماعي" : "تم تفعيل الجماعي");

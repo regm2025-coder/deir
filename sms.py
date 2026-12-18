@@ -7,6 +7,7 @@
 - «مرة واحدة على الأكثر»: لا تُعاد رسالة قد تكون خرجت فعلاً دون تأكيد بشري. الإعادة التلقائية فقط حين يُثبَت أن شيئاً لم يُرسَل.
 - الحالات: pending → processing → sent | failed.
 """
+import datetime as _dt
 import hashlib
 import re
 import secrets
@@ -312,7 +313,7 @@ def register(A):
                  for r in d.execute("SELECT * FROM sms_queue ORDER BY id DESC LIMIT 40").fetchall()]
         logs = [{"ts": r["ts"], "level": r["level"], "event": r["event"], "queue_id": r["queue_id"], "detail": r["detail"]}
                 for r in d.execute("SELECT * FROM sms_log ORDER BY id DESC LIMIT 30").fetchall()]
-        return jsonify({"config": c, "test_ok": test_ok(d), "counts": counts,
+        return jsonify({"config": c, "test_ok": test_ok(d), "counts": counts, "broadcasts": recent_broadcasts(d),
                         "sent_hour": d.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE sent_ts >= ?", (t0 - 3600,)).fetchone()["n"],
                         "sent_day": d.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE sent_ts >= ?", (t0 - 86400,)).fetchone()["n"],
                         "devices": [device_row(r, c, t0) for r in d.execute("SELECT * FROM sms_devices ORDER BY id").fetchall()],
@@ -428,6 +429,152 @@ def register(A):
                 raise ApiError("تُلغى الرسائل المعلّقة فقط", 409)
             A.audit("sms.cancel", "sms_queue", qid, {})
         return jsonify({"ok": True})
+
+    # ------------------------------------------------------------ رسالة جماعية يدوية (من صفحة «رسائل SMS»)
+    BID_RE = re.compile(r"^[0-9a-f]{12}-\d{4}-\d{2}-\d{2}$")
+
+    def bid_for(text):
+        """معرّف الرسالة الجماعية = بصمة النص + يوم عدن. نفس النص في نفس اليوم لا يُرسَل لنفس العضو مرتين (ضغط مكرر/إعادة محاولة)."""
+        tz = getattr(A, "LOCAL_TZ", None) or __import__("zoneinfo").ZoneInfo("Asia/Aden")
+        norm = " ".join(str(text).split())
+        return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12] + "-" + _dt.datetime.now(tz).date().isoformat()
+
+    def targets(d, line_id):
+        """المستهدفون: عضو فعّال + رقم + موافقة SMS سارية فقط (يُعاد فحصها لحظة السحب أيضاً)."""
+        sql = ("SELECT m.id, m.full_name, m.phone, l.name AS line_name FROM members m JOIN lines l ON l.id = m.line_id "
+               "WHERE m.active = 1 AND m.sms_consent = 1 AND m.phone IS NOT NULL AND m.phone <> ''")
+        ps = []
+        if line_id:
+            sql += " AND m.line_id = ?"; ps.append(line_id)
+        return d.execute(sql + " ORDER BY m.id", ps).fetchall()
+
+    def gate_reason(d, c):
+        if not c["enabled"]:
+            return "الإرسال العام متوقف. فعّله من «الحالة والحدود».", "disabled"
+        if not c["bulk_enabled"]:
+            return "الإرسال الجماعي متوقف. فعّله بعد نجاح رسالة الاختبار.", "bulk_disabled"
+        if not test_ok(d):
+            return "لم تنجح رسالة اختبار بعد. أرسل رسالة اختبار واحدة وتأكد من وصولها.", "test_required"
+        return None, None
+
+    def capacity(d, c):
+        t0 = now()
+        sent_d = d.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE sent_ts >= ?", (t0 - 86400,)).fetchone()["n"]
+        backlog = d.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE status IN ('pending','processing')").fetchone()["n"]
+        return max(0, c["daily_limit"] - sent_d - backlog)
+
+    def bc_args(d, c, data, need_text):
+        line_id = A.to_int(data["line_id"], "الخط", 1, 10**9) if data.get("line_id") not in (None, "", 0, "0") else None
+        raw = str(data.get("text") or "")
+        text = sms_text(raw, c["max_len"]) if (raw.strip() or need_text) else ""
+        return text, line_id
+
+    @app.post("/api/sms/broadcast/preview")
+    @A.abbot_required
+    @guard
+    def api_sms_broadcast_preview():
+        """معاينة دون أي كتابة: عدد المستهدفين وأسماؤهم (أرقام مقنَّعة) وسبب المنع إن وُجد."""
+        d = db(); c = cfg(d)
+        text, line_id = bc_args(d, c, A.body(), False)
+        rows = targets(d, line_id)
+        qs = " AND m.line_id = ?" if line_id else ""
+        base = [line_id] if line_id else []
+        active = d.execute("SELECT COUNT(*) AS n FROM members m WHERE m.active = 1" + qs, base).fetchone()["n"]
+        with_phone = d.execute("SELECT COUNT(*) AS n FROM members m WHERE m.active = 1 AND m.phone IS NOT NULL AND m.phone <> ''" + qs, base).fetchone()["n"]
+        already = 0
+        if text and rows:
+            pre = f"bc:{bid_for(text)}:m:"
+            have = {r["dedupe_key"] for r in d.execute("SELECT dedupe_key FROM sms_queue WHERE dedupe_key LIKE ?", (pre + "%",)).fetchall()}
+            already = sum(1 for r in rows if f"{pre}{r['id']}" in have)
+        reason, code = gate_reason(d, c)
+        cap = capacity(d, c)
+        new = len(rows) - already
+        if not reason:
+            if not text:
+                reason, code = "اكتب نص الرسالة أولاً.", "text_required"
+            elif not rows:
+                reason, code = "لا يوجد أعضاء مستهدفون (رقم + موافقة SMS).", "no_recipients"
+            elif new == 0:
+                reason, code = "أُضيفت هذه الرسالة لكل المستهدفين اليوم؛ لا جديد.", "already_queued"
+            elif len(rows) > MAX_BULK:
+                reason, code = f"عدد المستهدفين {len(rows)} يتجاوز {MAX_BULK} في الرسالة الواحدة. اختر خطاً محدداً.", "over_limit"
+            elif new > cap:
+                reason, code = f"يتجاوز السعة المتاحة اليوم ({cap}) حسب الحد اليومي والطابور الحالي. اختر خطاً أو انتظر.", "over_capacity"
+        seg = 0 if not text else (1 if len(text) <= 70 else -(-len(text) // 67))
+        return jsonify({"ok": True, "targets": len(rows), "new": new, "already_queued": already, "active_members": active, "with_phone": with_phone,
+                        "excluded_no_phone": active - with_phone, "excluded_no_consent": with_phone - len(rows),
+                        "can_send": reason is None, "blocked_reason": reason, "blocked_code": code, "capacity": cap, "chars": len(text), "segments_each": seg,
+                        "hours_estimate": -(-new // max(1, c["hourly_limit"])) if new else 0, "max_len": c["max_len"],
+                        "sample": [{"name": r["full_name"], "phone": mask(r["phone"]), "line": r["line_name"]} for r in rows[:50]]})
+
+    @app.post("/api/sms/broadcast")
+    @A.abbot_required
+    @guard
+    def api_sms_broadcast_send():
+        """يضيف الرسالة الجماعية إلى الطابور فقط (pending). الإرسال الفعلي يتم من الهاتف بحدود الدفعة والساعة واليوم، وتُفحص الموافقة لحظة السحب."""
+        d = db(); c = cfg(d)
+        reason, code = gate_reason(d, c)
+        if reason:
+            raise ApiError(reason, 409, code=code)
+        text, line_id = bc_args(d, c, A.body(), True)
+        rows = targets(d, line_id)
+        if not rows:
+            raise ApiError("لا يوجد أعضاء مستهدفون (رقم + موافقة SMS).", 400, code="no_recipients")
+        if len(rows) > MAX_BULK:
+            raise ApiError(f"عدد المستهدفين {len(rows)} يتجاوز {MAX_BULK} في الرسالة الواحدة. اختر خطاً محدداً.", 409, code="over_limit")
+        bid = bid_for(text); pre = f"bc:{bid}:m:"
+        have = {r["dedupe_key"] for r in d.execute("SELECT dedupe_key FROM sms_queue WHERE dedupe_key LIKE ?", (pre + "%",)).fetchall()}
+        new = [r for r in rows if f"{pre}{r['id']}" not in have]
+        cap = capacity(d, c)
+        if new and len(new) > cap:
+            raise ApiError(f"عدد الجديد {len(new)} يتجاوز السعة المتاحة اليوم ({cap}) حسب الحد اليومي والطابور الحالي.", 409, code="over_capacity", capacity=cap)
+        queued = dup = 0
+        with tx() as t:
+            for m in rows:
+                body = sms_text(A.wa_text(text, m["full_name"]), c["max_len"])
+                cur = t.execute("INSERT INTO sms_queue(dedupe_key, kind, phone, body, member_id, status, created_at, created_by, gateway_id) "
+                                "VALUES (?, 'announcement', ?, ?, ?, 'pending', ?, ?, ?) ON CONFLICT(dedupe_key) DO NOTHING",
+                                (f"{pre}{m['id']}", m["phone"], body, m["id"], A.now_iso(), g.user["id"], "deir-" + secrets.token_hex(10)))
+                if cur.rowcount == 1:
+                    queued += 1
+                else:
+                    dup += 1
+            A.audit("sms.broadcast", "sms_broadcast", bid, {"targets": len(rows), "queued": queued, "duplicates_skipped": dup, "line_id": line_id})
+            log(t, "info", "broadcast_queued", None, None, f"{bid} queued={queued} dup={dup}")
+        return jsonify({"ok": True, "bid": bid, "targets": len(rows), "queued": queued, "duplicates_skipped": dup}), 201
+
+    def bc_summary(rows):
+        out = {"pending": 0, "processing": 0, "sent": 0, "failed": 0}
+        errs = {}
+        for r in rows:
+            out[r["status"]] += 1
+            if r["status"] == "failed" and r["error_code"]:
+                errs[r["error_code"]] = errs.get(r["error_code"], 0) + 1
+        return out, errs
+
+    def recent_broadcasts(d):
+        groups = {}
+        for r in d.execute("SELECT dedupe_key, status, error_code, body, created_at FROM sms_queue WHERE dedupe_key LIKE 'bc:%' ORDER BY id DESC LIMIT 1500").fetchall():
+            bid = r["dedupe_key"].split(":")[1]
+            gp = groups.setdefault(bid, {"rows": [], "body": r["body"], "created_at": r["created_at"]})
+            gp["rows"].append(r)
+        out = []
+        for bid, gp in list(groups.items())[:5]:
+            counts, errs = bc_summary(gp["rows"])
+            out.append({"bid": bid, "total": len(gp["rows"]), "counts": counts, "errors": errs, "preview": gp["body"][:40], "created_at": gp["created_at"]})
+        return out
+
+    @app.get("/api/sms/broadcast/<bid>")
+    @A.abbot_required
+    @guard
+    def api_sms_broadcast_status(bid):
+        if not BID_RE.match(bid):
+            raise ApiError("معرّف غير صالح", 400)
+        rows = db().execute("SELECT status, error_code FROM sms_queue WHERE dedupe_key LIKE ?", (f"bc:{bid}:m:%",)).fetchall()
+        if not rows:
+            raise ApiError("غير موجودة", 404)
+        counts, errs = bc_summary(rows)
+        return jsonify({"bid": bid, "total": len(rows), "counts": counts, "errors": errs})
 
     @app.post("/api/sms/announcements/<int:aid>/enqueue")
     @A.abbot_required

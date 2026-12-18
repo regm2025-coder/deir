@@ -321,6 +321,114 @@ class T(unittest.TestCase):
         for i in range(5): self.ab.post("/api/sms/devices", {"name": "د%d" % i})
         self.assertEqual(self.ab.post("/api/sms/devices", {"name": "زائد"}).status_code, 409)   # حد الأجهزة
 
+    # ---------------------------------------------------------------- رسالة جماعية يدوية
+    def mark_test_ok(self):
+        import secrets
+        self.con.execute("INSERT INTO sms_queue(dedupe_key, kind, phone, body, status, created_at, sent_at, sent_ts, gateway_id) VALUES (?, 'test', '967770000000', 'اختبار', 'sent', ?, ?, ?, ?)",
+                         ("test:" + secrets.token_hex(6), A.now_iso(), A.now_iso(), int(time.time()), "deir-" + secrets.token_hex(6)))
+
+    def bc_world(self):
+        """عالم صغير: A,B موافقان برقم (خط 1)، C موافق بلا رقم، D واتساب فقط، E موافق لكنه معطّل، F موافق في خط آخر. يُنشأ مرة ويُعاد ضبطه كل مرة."""
+        self.reset_queue()
+        if not getattr(T, "bc_ids", None):
+            self.con.execute("UPDATE members SET sms_consent = 0, wa_consent = 0")
+            T.bc_ids = {n: self.mk_member(f"عضو {n} اسم ثالث", "96777000" + str(ord(n)), sms=False) for n in "ABCDEF"}
+            r = self.ab.post("/api/supervisors", {"phone": "771600777", "password": "Temp#Pass12", "full_name": "مشرف ثانٍ", "line_name": "خط ص", "region": "م"}); assert r.status_code == 201, r.json
+            T.other_line = self.con.execute("SELECT id FROM lines WHERE name = 'خط ص'").fetchone()["id"]
+            T.line1 = self.con.execute("SELECT line_id FROM members WHERE id = ?", (T.bc_ids["A"],)).fetchone()["line_id"]
+        ids = T.bc_ids
+        self.con.execute("UPDATE members SET sms_consent = 0, wa_consent = 0 WHERE id IN (%s)" % ",".join(str(i) for i in ids.values()))
+        for i, n in enumerate("ABCDEF", 1):
+            self.con.execute("UPDATE members SET phone = ?, active = 1, line_id = ?, sms_consent = ?, wa_consent = ? WHERE id = ?",
+                             ("9677719%05d" % i, T.other_line if n == "F" else T.line1, 1 if n in "ABCEF" else 0, 1 if n == "D" else 0, ids[n]))
+        self.con.execute("UPDATE members SET phone = NULL WHERE id = ?", (ids["C"],)); self.con.execute("UPDATE members SET active = 0 WHERE id = ?", (ids["E"],))
+        return ids
+
+    def test_14_broadcast_blocked_unless_enabled_bulk_and_test_ok(self):
+        ids = self.bc_world(); self.settings(enabled=0); self.settings(enabled=0)
+        for code, setup in (("disabled", lambda: None), ("bulk_disabled", lambda: self.settings(enabled=1)), ("test_required", lambda: self.con.execute("UPDATE settings SET value = '1' WHERE key = 'sms_bulk_enabled'") or self.con.execute("INSERT INTO settings(key, value) SELECT 'sms_bulk_enabled', '1' WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'sms_bulk_enabled')"))):
+            setup()
+            pv = self.ab.post("/api/sms/broadcast/preview", {"text": "إعلان"}).json
+            self.assertFalse(pv["can_send"], code); self.assertEqual(pv["blocked_code"], code)
+            r = self.ab.post("/api/sms/broadcast", {"text": "إعلان"}); self.assertEqual((r.status_code, r.json["code"]), (409, code))
+            self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM sms_queue").fetchone()["n"], 0)         # لا شيء أُضيف
+        self.assertEqual(self.status()["config"]["bulk_enabled"], 1 if True else 0)                              # لم يُفعَّل الجماعي من هذه الميزة
+
+    def test_15_broadcast_preview_counts_only_phone_and_active_sms_consent(self):
+        ids = self.bc_world(); self.mark_test_ok(); self.settings(enabled=1, bulk_enabled=1)
+        before = self.con.execute("SELECT COUNT(*) AS n FROM sms_queue").fetchone()["n"]
+        pv = self.ab.post("/api/sms/broadcast/preview", {"text": "مرحباً {الاسم}"}).json
+        self.assertEqual(pv["targets"], 3)                                          # A,B,F فقط (C بلا رقم، D بلا موافقة SMS، E معطّل)
+        self.assertEqual(sorted(x["name"][:5] for x in pv["sample"]), ["عضو A", "عضو B", "عضو F"])
+        self.assertTrue(all("••••" in x["phone"] and "96777" not in x["phone"].replace("967", "", 1)[:0] for x in pv["sample"]))
+        self.assertNotIn("96777190001", str(pv))                                    # الأرقام مقنَّعة
+        self.assertTrue(pv["can_send"]); self.assertIsNone(pv["blocked_reason"])
+        self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM sms_queue").fetchone()["n"], before)           # المعاينة لا تكتب شيئاً
+        one = self.ab.post("/api/sms/broadcast/preview", {"text": "x", "line_id": T.other_line}).json; self.assertEqual(one["targets"], 1)
+        two = self.ab.post("/api/sms/broadcast/preview", {"text": "x", "line_id": T.line1}).json; self.assertEqual(two["targets"], 2)
+        self.assertEqual(self.ab.post("/api/sms/broadcast/preview", {"text": ""}).json["blocked_code"], "text_required")
+        self.assertEqual(self.ab.post("/api/sms/broadcast/preview", {"text": "ي" * 600}).status_code, 400)
+
+    def test_16_broadcast_send_queues_once_no_duplicates_and_personalizes(self):
+        ids = self.bc_world(); self.mark_test_ok(); self.settings(enabled=1, bulk_enabled=1)
+        r = self.ab.post("/api/sms/broadcast", {"text": "السلام عليكم {الاسم}، اجتماع غداً"}); self.assertEqual(r.status_code, 201, r.json)
+        self.assertEqual((r.json["targets"], r.json["queued"], r.json["duplicates_skipped"]), (3, 3, 0)); bid = r.json["bid"]
+        rows = self.con.execute("SELECT status, body, kind, member_id FROM sms_queue WHERE dedupe_key LIKE ?", (f"bc:{bid}:m:%",)).fetchall()
+        self.assertEqual({x["status"] for x in rows}, {"pending"}); self.assertTrue(all("عضو" in x["body"] and "{الاسم}" not in x["body"] for x in rows))
+        # إعادة الضغط/المحاولة (نفس النص ولو بمسافات مختلفة) لا تضيف شيئاً
+        for txt in ("السلام عليكم {الاسم}، اجتماع غداً", "  السلام عليكم   {الاسم}،  اجتماع غداً "):
+            r2 = self.ab.post("/api/sms/broadcast", {"text": txt}); self.assertEqual((r2.status_code, r2.json["queued"], r2.json["duplicates_skipped"]), (201, 0, 3))
+        self.assertEqual(self.con.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE kind = 'announcement'").fetchone()["n"], 3)
+        pv = self.ab.post("/api/sms/broadcast/preview", {"text": "السلام عليكم {الاسم}، اجتماع غداً"}).json
+        self.assertEqual((pv["already_queued"], pv["new"], pv["can_send"], pv["blocked_code"]), (3, 0, False, "already_queued"))
+        # نص مختلف = رسالة جديدة مشروعة
+        self.assertEqual(self.ab.post("/api/sms/broadcast", {"text": "تذكير: اجتماع غداً"}).json["queued"], 3)
+        # عضو أعطى موافقته بعد الإرسال الأول: يُضاف وحده عند إعادة النص نفسه
+        self.con.execute("UPDATE members SET sms_consent = 1 WHERE id = ?", (ids["D"],))
+        r3 = self.ab.post("/api/sms/broadcast", {"text": "السلام عليكم {الاسم}، اجتماع غداً"}); self.assertEqual((r3.json["queued"], r3.json["duplicates_skipped"]), (1, 3))
+        self.assertEqual(self.status()["config"]["bulk_enabled"], 1)
+        self.assertEqual(self.ab.post("/api/sms/broadcast", {"text": ""}).status_code, 400)
+        self.assertEqual(self.ab.post("/api/sms/broadcast", {"text": "ي" * 600}).status_code, 400)
+
+    def test_17_broadcast_respects_consent_at_delivery_and_batches_and_limits(self):
+        ids = self.bc_world(); self.mark_test_ok(); self.settings(enabled=1, bulk_enabled=1, hourly_limit=3, daily_limit=50, per_phone_daily=3, batch_max=2)
+        self.assertEqual(self.ab.post("/api/sms/broadcast", {"text": "إعلان مهم"}).json["queued"], 3)
+        self.con.execute("UPDATE members SET sms_consent = 0 WHERE id = ?", (ids["B"],))          # سحب الموافقة بعد الجدولة
+        d = Dev(T.tok); got = d.post("claim").json["messages"]
+        self.assertEqual(len(got), 2)                                                              # حجم الدفعة
+        phones = {m["to"] for m in got}
+        self.assertNotIn("+" + self.con.execute("SELECT phone FROM members WHERE id = ?", (ids["B"],)).fetchone()["phone"], phones)
+        for m in got: d.post("result", {"id": m["id"], "claim_id": m["claim_id"], "outcome": "sent"})
+        self.assertEqual(d.post("claim").json["messages"], [])                                     # لا بقية: B سُحبت موافقته
+        self.assertEqual(self.con.execute("SELECT error_code FROM sms_queue WHERE member_id = ? AND kind = 'announcement'", (ids["B"],)).fetchone()["error_code"], "consent_withdrawn")
+        # السعة: الحد اليومي يرفض ما يتجاوزه صراحةً
+        self.settings(daily_limit=4)      # أُرسل 3 (اختبار + 2)، فالمتاح 1 والمستهدف الجديد 2
+        r = self.ab.post("/api/sms/broadcast", {"text": "رسالة أخرى مختلفة"}); self.assertEqual((r.status_code, r.json["code"]), (409, "over_capacity"))
+        pv = self.ab.post("/api/sms/broadcast/preview", {"text": "رسالة أخرى مختلفة"}).json; self.assertEqual(pv["blocked_code"], "over_capacity")
+        import sms as S
+        old = S.MAX_BULK; S.MAX_BULK = 1; self.settings(daily_limit=500)
+        try:
+            r = self.ab.post("/api/sms/broadcast", {"text": "ثالثة مختلفة"}); self.assertEqual((r.status_code, r.json["code"]), (409, "over_limit"))
+            self.assertEqual(self.ab.post("/api/sms/broadcast", {"text": "ثالثة مختلفة", "line_id": T.other_line}).status_code, 201)
+        finally: S.MAX_BULK = old
+        self.settings(hourly_limit=30, daily_limit=200, batch_max=5)
+
+    def test_18_broadcast_status_permissions_and_summary(self):
+        ids = self.bc_world(); self.mark_test_ok(); self.settings(enabled=1, bulk_enabled=1, batch_max=5, hourly_limit=30, daily_limit=200)
+        bid = self.ab.post("/api/sms/broadcast", {"text": "حالة الإرسال"}).json["bid"]
+        d = Dev(T.tok); got = d.post("claim").json["messages"]; self.assertEqual(len(got), 3)
+        d.post("result", {"id": got[0]["id"], "claim_id": got[0]["claim_id"], "outcome": "sent"})
+        d.post("result", {"id": got[1]["id"], "claim_id": got[1]["claim_id"], "outcome": "failed", "error_code": "gateway_http_400"})
+        st = self.ab.get(f"/api/sms/broadcast/{bid}").json
+        self.assertEqual((st["total"], st["counts"]["sent"], st["counts"]["failed"], st["counts"]["processing"]), (3, 1, 1, 1)); self.assertEqual(st["errors"], {"gateway_http_400": 1})
+        top = self.status()["broadcasts"][0]; self.assertEqual((top["bid"], top["total"], top["counts"]["sent"]), (bid, 3, 1))
+        self.assertNotIn("96777", str(self.status()["broadcasts"]))
+        self.assertEqual(self.ab.get("/api/sms/broadcast/bad").status_code, 400); self.assertEqual(self.ab.get("/api/sms/broadcast/%s-2020-01-01" % ("0" * 12)).status_code, 404)
+        for m, u, js in (("post", "/api/sms/broadcast", {"text": "x"}), ("post", "/api/sms/broadcast/preview", {"text": "x"}), ("get", f"/api/sms/broadcast/{bid}", None)):
+            self.assertEqual((self.sup.get(u) if m == "get" else self.sup.post(u, js)).status_code, 403, u)
+            an = C(); self.assertEqual((an.get(u) if m == "get" else an.post(u, js)).status_code, 401, u)
+            self.assertEqual((A.app.test_client().get(u, headers={"Authorization": "Bearer " + T.tok}) if m == "get" else A.app.test_client().post(u, json=js, headers={"Authorization": "Bearer " + T.tok})).status_code, (401, 403)[m == "post"], u)   # رمز الجهاز لا يفتح الإدارة (POST بلا CSRF يُرفض 403، وGET بلا جلسة 401)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

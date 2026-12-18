@@ -2678,13 +2678,64 @@ import sms  # noqa: E402
 sms.register(sys.modules[__name__])
 
 
+# ------------------------------------------------------------------ تحقق ما بعد التهيئة (أعداد فقط، لا بيانات شخصية تُطبع)
+CORE_TABLES = ("users", "lines", "members", "events", "attendance", "attendance_scans", "wa_announcements", "wa_deliveries", "audit_log", "sync_ops")
+REQUIRED = {"members": ("phone", "wa_consent", "sms_consent"), "events": ("event_time", "reminder_message"),
+            "sms_devices": ("token_hash",), "sms_queue": ("dedupe_key", "status", "gateway_id"), "sms_log": ("event",)}
+
+
+def _columns(c, table):
+    if USE_PG:
+        return {r[0] for r in c.execute("SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ?", (table,)).fetchall()}
+    return {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def schema_snapshot():
+    """أعداد الصفوف في الجداول الأساسية الموجودة قبل التهيئة (None = الجدول غير موجود بعد)."""
+    c = connect()
+    try:
+        out = {}
+        for t in CORE_TABLES:
+            out[t] = c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] if _columns(c, t) else None
+        return out
+    finally:
+        c.close()
+
+
+def verify_schema(before):
+    c = connect(); ok = True
+    try:
+        print("— التحقق من الأعمدة والجداول المطلوبة —")
+        for t, cols in REQUIRED.items():
+            have = _columns(c, t)
+            for col in cols:
+                good = col in have; ok &= good
+                print(("OK   " if good else "FAIL ") + f"{t}.{col}")
+        print("— سلامة البيانات: عدد الصفوف قبل ← بعد —")
+        for t in CORE_TABLES:
+            after = c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            b = before.get(t)
+            good = b is None or after >= b; ok &= good
+            print(("OK   " if good else "FAIL ") + f"{t}: {'-' if b is None else b} ← {after}")
+        d = c.execute("SELECT COUNT(*) FROM members WHERE sms_consent <> 0").fetchone()[0]
+        good = d == 0 or (before.get("members") or 0) > 0; ok &= good
+        print(("OK   " if d == 0 else "NOTE ") + f"members بموافقة SMS مفعّلة: {d} (يجب أن تكون 0 بعد أول تهيئة: الموافقة غير مفعّلة افتراضياً)")
+        print("النتيجة:", "نجاح" if ok else "فشل")
+        return ok
+    finally:
+        c.close()
+
+
 # ------------------------------------------------------------------ سطر الأوامر
 def cli():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
     if cmd == "init-db":
         startup_checks()
+        before = schema_snapshot()
         init_db()
-        print("تم تجهيز قاعدة البيانات:", DB_PATH)
+        print("تم تجهيز قاعدة البيانات:", "PostgreSQL" if USE_PG else DB_PATH)
+        if not verify_schema(before):
+            raise SystemExit("فشل التحقق بعد التهيئة (راجع الأسطر أعلاه). لا تدمج ولا تنشر.")
     elif cmd == "create-admin":
         startup_checks()
         init_db()

@@ -15,7 +15,7 @@ URL = os.environ.get("DATABASE_URL", "").strip()
 BACKEND = "postgres" if URL else "sqlite"
 
 # الجداول التي لها عمود id يُعاد بعد INSERT ليعمل cursor.lastrowid كما في SQLite
-_ID_TABLES = {"users", "lines", "members", "events", "attendance", "audit_log", "login_attempts", "attendance_scans", "officials", "org_positions", "wa_announcements", "wa_deliveries", "sms_devices", "sms_queue", "sms_log"}
+_ID_TABLES = {"users", "lines", "members", "events", "attendance", "audit_log", "login_attempts", "attendance_scans", "officials", "org_positions", "wa_announcements", "wa_deliveries", "sms_devices", "sms_queue", "sms_log", "staff_sms_consent_log"}
 _INSERT_RE = re.compile(r"^\s*INSERT\s+INTO\s+([a-z_]+)", re.I)
 
 # أسماء القيود في PostgreSQL ← المفاتيح التي يبحث عنها app.py في رسالة الخطأ (كما في SQLite)
@@ -397,6 +397,11 @@ def init_schema(conn, base_dir):
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_phone ON users(phone) WHERE phone IS NOT NULL")
         if _sqlite_whatsapp(conn):  # أُعيد بناء جدول فقد محفّزاته مع الحذف ⇒ نعيد إنشاءها (idempotent)
             conn.executescript((base_dir / "schema.sql").read_text(encoding="utf-8"))
+        qcols = [r[1] for r in conn.execute("PRAGMA table_info(sms_queue)").fetchall()]   # ترحيل إضافي: أعمدة مستلمي الموظفين (بلا مفتاح أجنبي)
+        for col, ddl in (("recipient_type", "TEXT"), ("recipient_id", "INTEGER")):
+            if qcols and col not in qcols:
+                conn.execute(f"ALTER TABLE sms_queue ADD COLUMN {col} {ddl}")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sms_q_recipient ON sms_queue(recipient_type, recipient_id)")
         scols = [r[1] for r in conn.execute("PRAGMA table_info(attendance_scans)").fetchall()]
         for col in ("device_id", "client_ts"):  # بيانات الجهاز ووقته الخام لعمليات دون اتصال
             if col not in scols:

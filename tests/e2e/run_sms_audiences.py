@@ -70,7 +70,7 @@ try:
         pg.check("#bc-lines input >> nth=1"); prev(); check("two lines: 3 members", "3 مستلم مؤهَّل" in out(), out()[:200])
         for v in ("admins", "line_supervisors", "management", "committee"): pg.check(f"#bc-aud input[value={v}]")
         prev()
-        check("staff categories add NO recipients (no SMS consent record) and are listed as excluded", "3 مستلم مؤهَّل" in out() and "بلا موافقة SMS" in out() and "لا سجل موافقة للموظفين" in pg.inner_html("#bc-out"), out()[:300])
+        check("staff categories add NO recipients (default not consenting) and are listed as excluded", "3 مستلم مؤهَّل" in out() and "بلا موافقة SMS" in pg.inner_html("#bc-out"), out()[:300])
         check("staff names appear only under excluded", "مشرف خط1" in pg.inner_html("#bc-out") and "مشرف خط1" not in pg.inner_text("#bc-out").split("المستبعَدون")[0])
         pg.fill("#bc-q", "بيشوي"); poll(lambda: pg.locator("[data-add]").count() >= 1, 8)
         check("name search returns the member with masked phone only", pg.locator("[data-add]").count() >= 1 and "••••" in pg.inner_text("#bc-res") and "7710" not in pg.inner_text("#bc-res"))

@@ -50,7 +50,7 @@
             ${gate ? html`<p class="hint" style="color:var(--danger,#b3261e)">لا يمكن الإرسال الآن: ${gate}</p>` : ""}
             <div class="field"><label>نص الرسالة (يمكن استخدام {الاسم} للاسم الأول)</label><textarea class="input" id="bc-text" rows="4" maxlength="900">${BC.text}</textarea><div class="hint" id="bc-cnt"></div></div>
             <div class="field"><label>الفئات</label><div class="row" id="bc-aud" style="gap:.75rem;flex-wrap:wrap">${AUDS.map(([k, n]) => html`<label class="row" style="gap:.3rem"><input type="checkbox" value="${k}" ${BC.aud.includes(k) ? "checked" : ""}> ${n}</label>`)}</div>
-              <div class="hint">الإرسال لا يتم إلا لمن له رقم وموافقة SMS مسجَّلة. الموافقة مسجَّلة للأعضاء فقط، فسيظهر المدراء والمشرفون والمسؤولون في المعاينة مستبعَدين (لا سجل موافقة لهم).</div></div>
+              <div class="hint">الإرسال لا يتم إلا لمن له رقم وموافقة SMS مسجَّلة. موافقة الأعضاء من بطاقة العضو، وموافقة الموظفين من قسم «موافقات الموظفين» أدناه؛ غير الموافق يُستبعَد حتى لو اخترته بالاسم.</div></div>
             <div class="field"><label>الخطوط (اختر واحداً أو أكثر؛ بلا اختيار = كل الخطوط للأعضاء)</label><div class="row" id="bc-lines" style="gap:.75rem;flex-wrap:wrap">${lines.map((l) => html`<label class="row" style="gap:.3rem"><input type="checkbox" value="${l.id}" ${BC.lines.includes(String(l.id)) ? "checked" : ""}> ${l.name}</label>`)}</div></div>
             <div class="field"><label>أشخاص بالاسم</label><input class="input" id="bc-q" placeholder="ابحث بالاسم (حرفان على الأقل)" autocomplete="off"><div id="bc-res" class="small"></div><div class="row" id="bc-chips" style="gap:.4rem;flex-wrap:wrap;margin-top:.4rem"></div></div>
             <div class="row" style="gap:.5rem;flex-wrap:wrap"><button class="btn ghost" id="bc-prev">معاينة المستلمين</button><button class="btn" id="bc-send" disabled>إرسال الرسالة الجماعية</button></div>
@@ -59,6 +59,10 @@
           </div>
           ${s.broadcasts && s.broadcasts.length ? html`<div class="table-wrap" style="margin-top:1rem"><table class="t"><thead><tr><th>الرسالة</th><th>المستلمون</th><th>بانتظار</th><th>أُرسلت</th><th>فشلت</th><th>الوقت</th></tr></thead><tbody>${s.broadcasts.map((b) => html`<tr><td class="small" dir="auto">${b.preview}</td><td>${b.total}</td><td>${b.counts.pending + b.counts.processing}</td><td>${b.counts.sent}</td>
             <td>${b.counts.failed}${Object.keys(b.errors).length ? html` <span class="small muted">(${Object.entries(b.errors).map(([k, v]) => k + " " + v).join("، ")})</span>` : ""}</td><td class="small">${App.fmtTime(b.created_at)}</td></tr>`)}</tbody></table></div>` : ""}</section>
+        <section class="card" id="stf-sec" style="margin-bottom:1rem"><div class="card-head"><h3>موافقات الموظفين على استقبال SMS</h3><span class="badge gray" id="stf-sum"></span></div>
+          <p class="hint">الحالة الافتراضية للجميع «غير موافق». سجّل الموافقة هنا فقط بعد أن تأخذها من الشخص نفسه. لا يصل أي موظف رسالة جماعية دون موافقة سارية، وإلغاؤها يوقف رسائله المعلّقة فوراً. السجل السابق يبقى محفوظاً.</p>
+          <div class="field"><input class="input" id="stf-q" placeholder="ابحث عن موظف بالاسم أو الصفة (مدير، مشرف خط، إدارة الدير، لجنة الدير)" autocomplete="off"></div>
+          <div id="stf"><div class="loading"><span class="spinner"></span></div></div></section>
         <section class="card" style="margin-bottom:1rem"><div class="card-head"><h3>آخر الرسائل</h3></div>
           ${s.items.length ? html`<div class="table-wrap"><table class="t"><thead><tr><th>#</th><th>النوع</th><th>إلى</th><th>الحالة</th><th>المحاولات</th><th>ملاحظة</th><th></th></tr></thead><tbody>${s.items.map((i) => html`<tr><td>${i.id}</td><td>${KIND[i.kind] || i.kind}</td><td class="num" dir="ltr">${i.to}</td>
             <td><span class="badge ${ST[i.status] ? ST[i.status][1] : "gray"}">${ST[i.status] ? ST[i.status][0] : i.status}</span>${i.needs_review ? html` <span class="badge err">راجع قبل الإعادة</span>` : ""}</td><td>${i.attempts}</td><td class="small muted">${i.error_msg || i.error_code || ""}</td>
@@ -120,6 +124,7 @@
       $("#lim").onsubmit = (e) => { e.preventDefault(); const f = new FormData(e.target), b = {}; f.forEach((v, k) => (b[k] = Number(v))); save(b, "تم حفظ الحدود"); };
       $("#tf").onsubmit = (e) => { e.preventDefault(); const b = e.submitter; busy(b, async () => { try { await api("/sms/test", { method: "POST", body: { phone: new FormData(e.target).get("phone") } }); toast("أُضيفت رسالة الاختبار؛ سيلتقطها الهاتف في دورته القادمة"); load(); } catch (er) { toast(er.message, "err"); } }); };
       $("#nd").onclick = () => newDevice(load);
+      staffPanel();
       $$("[data-rev]").forEach((b) => (b.onclick = async () => { if (!confirm("إلغاء رمز هذا الجهاز؟ سيتوقف عن الإرسال فوراً.")) return; try { await api(`/sms/devices/${b.dataset.rev}/revoke`, { method: "POST", body: {} }); load(); } catch (e) { toast(e.message, "err"); } }));
       $$("[data-cancel]").forEach((b) => (b.onclick = async () => { try { await api(`/sms/queue/${b.dataset.cancel}/cancel`, { method: "POST", body: {} }); load(); } catch (e) { toast(e.message, "err"); } }));
       $$("[data-retry]").forEach((b) => (b.onclick = async () => {
@@ -130,6 +135,53 @@
     }
     await load();
   }, { roles: ["abbot"] });
+
+  const SSTATE = { granted: ["موافق", "ok"], none: ["غير موافق", "gray"], revoked: ["أُلغيت الموافقة", "err"], stale: ["الرقم تغيّر — غير موافق", "warn"] };
+  const fdt = (v) => (v ? String(v).replace("T", " ").slice(0, 16) : "");
+  function staffPanel() {
+    let t = null;
+    const box = $("#stf");
+    async function load() {
+      try {
+        const r = await api("/sms/staff?q=" + encodeURIComponent($("#stf-q").value.trim()));
+        $("#stf-sum").textContent = `${r.granted} موافق من ${r.total}`;
+        box.innerHTML = r.items.length ? html`<div class="table-wrap"><table class="t"><thead><tr><th>الموظف</th><th>الصفة</th><th>الجوال</th><th>الحالة</th><th>التفاصيل</th><th></th></tr></thead><tbody>${r.items.map((x) => html`<tr>
+          <td>${x.name}${x.active ? "" : html` <span class="badge gray">غير فعّال</span>`}</td><td class="small">${x.cats.join("، ")}</td>
+          <td dir="ltr" class="num">${x.phone || "—"}</td><td><span class="badge ${SSTATE[x.state][1]}">${SSTATE[x.state][0]}</span></td>
+          <td class="small muted">${x.granted_at ? html`وافق: ${fdt(x.granted_at)} · سجّلها ${x.granted_by || "—"} · ${x.source || ""}${x.attested ? " · بإقرار" : ""}` : ""}${x.revoked_at ? html`<br>أُلغيت: ${fdt(x.revoked_at)} · ${x.revoked_by || "—"}` : ""}</td>
+          <td class="row" style="gap:.3rem;flex-wrap:wrap">${x.consent ? html`<button class="btn sm ghost" data-rv="${x.type}:${x.id}">إلغاء الموافقة</button>` : html`<button class="btn sm" data-gr="${x.type}:${x.id}" ${x.has_phone && x.active ? "" : "disabled"} title="${x.has_phone ? "" : "لا رقم جوال"}">تسجيل الموافقة</button>`}<button class="btn sm ghost" data-hs="${x.type}:${x.id}">السجل</button></td></tr>`)}</tbody></table></div>`.s : html`<div class="empty"><p>لا نتائج</p></div>`.s;
+        const byKey = (k) => r.items.find((x) => `${x.type}:${x.id}` === k);
+        $$("[data-gr]", box).forEach((b) => (b.onclick = () => grant(byKey(b.dataset.gr), r.sources, load)));
+        $$("[data-rv]", box).forEach((b) => (b.onclick = async () => {
+          const x = byKey(b.dataset.rv);
+          if (!confirm(`إلغاء موافقة «${x.name}» على استقبال SMS؟ ستُلغى رسائله المعلّقة، ويبقى سجل الموافقة السابق.`)) return;
+          try { const o = await api(`/sms/staff/${x.type}/${x.id}/consent`, { method: "POST", body: { consent: false } }); toast((o.cancelled_pending ? `أُلغيت الموافقة وأُوقفت ${o.cancelled_pending} رسالة معلّقة` : "أُلغيت الموافقة") + (o.in_flight ? ` — تنبيه: ${o.in_flight} رسالة سحبها الهاتف قبل الإلغاء وقد تصل` : "")); load(); } catch (e) { toast(e.message, "err"); }
+        }));
+        $$("[data-hs]", box).forEach((b) => (b.onclick = () => history(byKey(b.dataset.hs))));
+      } catch (e) { box.innerHTML = html`<div class="empty"><p>${e.message}</p></div>`.s; }
+    }
+    $("#stf-q").oninput = () => { clearTimeout(t); t = setTimeout(load, 250); };
+    load();
+  }
+  function grant(x, sources, done) {
+    const m = modal({ title: "تسجيل موافقة SMS: " + x.name, body: html`<form id="gf" class="stack"><p class="small">الرقم: <b dir="ltr">${x.phone}</b></p>
+      <div class="field"><label>مصدر الموافقة</label><select class="input" name="source" required>${Object.entries(sources).map(([k, v]) => html`<option value="${k}">${v}</option>`)}</select></div>
+      <label class="row" style="gap:.4rem;align-items:flex-start"><input type="checkbox" name="attested" required> <span>أقرّ بأنني أخذت موافقة هذا الشخص نفسه على استقبال رسائل SMS من الدير على هذا الرقم.</span></label>
+      <div class="field"><label>ملاحظة (اختياري)</label><input class="input" name="note" maxlength="200"></div>
+      <button class="btn" type="submit">حفظ الموافقة</button></form>` });
+    $("#gf").onsubmit = (e) => {
+      e.preventDefault(); const f = new FormData(e.target);
+      busy(e.submitter, async () => {
+        try { await api(`/sms/staff/${x.type}/${x.id}/consent`, { method: "POST", body: { consent: true, source: f.get("source"), attested: f.get("attested") === "on", note: f.get("note") } }); m.close(); toast("سُجّلت الموافقة"); done(); }
+        catch (er) { toast(er.message, "err"); }
+      });
+    };
+  }
+  async function history(x) {
+    let items = [];
+    try { items = (await api(`/sms/staff/${x.type}/${x.id}/history`)).items; } catch (e) { toast(e.message, "err"); return; }
+    modal({ title: "سجل الموافقات: " + x.name, body: html`${items.length ? html`<table class="t"><thead><tr><th>الإجراء</th><th>الوقت</th><th>بواسطة</th><th>المصدر</th></tr></thead><tbody>${items.map((h) => html`<tr><td>${h.action === "grant" ? "موافقة" : "إلغاء"}</td><td dir="ltr" class="num">${fdt(h.at)}</td><td>${h.by || "—"}</td><td class="small">${h.source || ""}${h.attested ? " · بإقرار" : ""}</td></tr>`)}</tbody></table>` : html`<p>لا سجل.</p>`}` });
+  }
 
   function newDevice(done) {
     const m = modal({ title: "جهاز إرسال جديد", body: html`<form id="ndf" class="stack"><div class="field"><label>اسم الجهاز</label><input class="input" name="name" required maxlength="40" placeholder="هاتف الدير"></div><button class="btn" type="submit">إنشاء الرمز</button></form><div id="tk"></div>` });

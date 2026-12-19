@@ -856,6 +856,8 @@ def api_supervisor_update(uid):
         if "users.phone" in str(e):
             raise ApiError("رقم الجوال مسجّل لمشرف آخر", 409)
         raise ApiError("يوجد خط بنفس الاسم", 409)
+    if "phone" in fields and fields["phone"] != sup["phone"] and hasattr(sys.modules[__name__], "sms_staff_phone_changed"):
+        sms_staff_phone_changed("user", uid, fields["phone"])    # الموافقة كانت على الرقم القديم
     return jsonify({"ok": True})
 
 
@@ -2524,6 +2526,8 @@ def api_org_account_update(oid):
             audit("org.account.update", "official", oid, changes)
     except DB.IntegrityError:
         raise ApiError("رقم الجوال مسجّل لحساب آخر", 409)
+    if "phone" in fields and fields["phone"] != o["phone"] and hasattr(sys.modules[__name__], "sms_staff_phone_changed"):
+        sms_staff_phone_changed("official", oid, fields["phone"])
     return jsonify({"ok": True})
 
 
@@ -2681,7 +2685,8 @@ sms.register(sys.modules[__name__])
 # ------------------------------------------------------------------ تحقق ما بعد التهيئة (أعداد فقط، لا بيانات شخصية تُطبع)
 CORE_TABLES = ("users", "lines", "members", "events", "attendance", "attendance_scans", "wa_announcements", "wa_deliveries", "audit_log", "sync_ops")
 REQUIRED = {"members": ("phone", "wa_consent", "sms_consent"), "events": ("event_time", "reminder_message"),
-            "sms_devices": ("token_hash",), "sms_queue": ("dedupe_key", "status", "gateway_id"), "sms_log": ("event",)}
+            "sms_devices": ("token_hash",), "sms_queue": ("dedupe_key", "status", "gateway_id", "recipient_type", "recipient_id"), "sms_log": ("event",),
+            "staff_sms_consent": ("subject_type", "subject_id", "consent", "phone", "granted_at", "revoked_at"), "staff_sms_consent_log": ("action", "at", "by_user")}
 
 
 def _columns(c, table):
@@ -2720,6 +2725,8 @@ def verify_schema(before):
         d = c.execute("SELECT COUNT(*) FROM members WHERE sms_consent <> 0").fetchone()[0]
         good = d == 0 or (before.get("members") or 0) > 0; ok &= good
         print(("OK   " if d == 0 else "NOTE ") + f"members بموافقة SMS مفعّلة: {d} (يجب أن تكون 0 بعد أول تهيئة: الموافقة غير مفعّلة افتراضياً)")
+        n = c.execute("SELECT COUNT(*) FROM staff_sms_consent WHERE consent = 1").fetchone()[0]
+        print(("OK   " if n == 0 else "NOTE ") + f"موظفون بموافقة SMS مسجَّلة: {n} (0 عند أول تهيئة؛ الافتراضي غير موافق)")
         print("النتيجة:", "نجاح" if ok else "فشل")
         return ok
     finally:

@@ -75,10 +75,39 @@ def register(A):
                 return f(*a, **k)
             except DB.Error as e:
                 m = str(e).lower()
-                if "sms_" in m and ("no such table" in m or "does not exist" in m or "no such column" in m):
+                if "sms_" in m and ("no such table" in m or "does not exist" in m or "no such column" in m or "has no column" in m):
                     raise ApiError("جداول SMS غير مهيأة بعد. شغّل «Neon init» (أو python app.py init-db) مرة واحدة — إضافة آمنة لا تمسّ البيانات.", 503, code="sms_not_migrated")
                 raise
         return w
+
+    def rget(r, k):
+        try:
+            return r[k]
+        except (KeyError, IndexError):   # قاعدة لم تُرحَّل بعد: لا عمود recipient_type ⇒ الرسالة لعضو
+            return None
+
+    STAFF_DEPT = {"general": "إدارة الدير", "advisory": "لجنة الدير"}
+    SRC = {"in_person": "مباشرة (وجهاً لوجه)", "phone_call": "مكالمة هاتفية", "written": "كتابياً", "message": "رسالة نصية أو محادثة"}
+
+    def staff_official_ids(d):
+        """المسؤولون الذين يحق لهم الموافقة: منصب في قسم general أو advisory."""
+        return {r["official_id"] for r in d.execute("SELECT DISTINCT op.official_id FROM official_positions op JOIN org_positions p ON p.id = op.position_id WHERE p.department IN ('general','advisory')").fetchall()}
+
+    def consent_valid(row, phone):
+        """موافقة سارية = صف موافق، والرقم الحالي هو الرقم الذي وُوفق عليه (تغيّره يُسقطها)."""
+        return bool(row and row["consent"] == 1 and phone and row["phone"] == phone)
+
+    def staff_ok(d, typ, sid, phone):
+        if typ == "user":
+            u = d.execute("SELECT active, phone, role FROM users WHERE id = ?", (sid,)).fetchone()
+            if not u or not u["active"] or u["role"] not in ("abbot", "line_supervisor") or not u["phone"] or u["phone"] != phone:
+                return False
+        else:
+            o = d.execute("SELECT o.active, o.phone, u.active AS uact FROM officials o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = ?", (sid,)).fetchone()
+            if not o or not o["active"] or o["uact"] not in (None, 1) or not o["phone"] or o["phone"] != phone or sid not in staff_official_ids(d):
+                return False
+        row = d.execute("SELECT consent, phone FROM staff_sms_consent WHERE subject_type = ? AND subject_id = ?", (typ, sid)).fetchone()
+        return consent_valid(row, phone)
 
     def test_ok(d):
         return bool(d.execute("SELECT 1 FROM sms_queue WHERE kind = 'test' AND status = 'sent' LIMIT 1").fetchone())
@@ -210,7 +239,13 @@ def register(A):
                 for r in cands:
                     if len(out) >= len(mine) + room:
                         break
-                    if r["member_id"]:   # الموافقة تُفحص لحظة السحب أيضاً: من سحبها بعد الجدولة لا تصله رسالة، أيّاً كان مصدر الرسالة
+                    if rget(r, "recipient_type") in ("user", "official"):   # موظف: موافقته وفعاليته ورقمه تُفحص لحظة السحب أيضاً
+                        if not staff_ok(t, r["recipient_type"], r["recipient_id"], r["phone"]):
+                            if t.execute("UPDATE sms_queue SET status = 'failed', error_code = 'consent_withdrawn', error_msg = ?, finished_at = ? WHERE id = ? AND status = 'pending'",
+                                         ("لا توجد موافقة SMS سارية لهذا الموظف", A.now_iso(), r["id"])).rowcount == 1:
+                                log(t, "warn", "consent_withdrawn", r["id"], dev["id"])
+                            continue
+                    elif r["member_id"]:   # الموافقة تُفحص لحظة السحب أيضاً: من سحبها بعد الجدولة لا تصله رسالة، أيّاً كان مصدر الرسالة
                         mem = t.execute("SELECT active, sms_consent, phone FROM members WHERE id = ?", (r["member_id"],)).fetchone()
                         if not mem or not mem["active"] or not mem["sms_consent"] or mem["phone"] != r["phone"]:
                             if t.execute("UPDATE sms_queue SET status = 'failed', error_code = 'consent_withdrawn', error_msg = ?, finished_at = ? WHERE id = ? AND status = 'pending'",
@@ -442,8 +477,8 @@ def register(A):
     AUD = {"members": "الأعضاء", "admins": "المدراء", "line_supervisors": "مشرفو الخطوط", "management": "إدارة الدير", "committee": "لجنة الدير"}
     # الأدوار الفعلية في النظام: users.role ∈ {abbot, line_supervisor, official}، والمسؤولون (officials) لهم مناصب في أقسام org_positions.department.
     # المدراء = حسابات abbot · مشرفو الخطوط = حسابات line_supervisor · إدارة الدير = مسؤولون بمنصب في القسم general · لجنة الدير = مسؤولون بمنصب في القسم advisory
-    # موافقة SMS (sms_consent) مسجَّلة للأعضاء فقط؛ لا سجل موافقة لحسابات الموظفين والمسؤولين، فيظهرون في المعاينة مستبعَدين ولا يُرسل لهم أبداً.
-    REASON = {"inactive": "غير فعّال", "no_phone": "بلا رقم", "no_consent": "بلا موافقة SMS"}
+    # الموافقة: الأعضاء members.sms_consent، والموظفون staff_sms_consent (يسجلها مشرف الدير؛ الافتراضي غير موافق وتسقط بتغيّر الرقم).
+    REASON = {"inactive": "غير فعّال", "no_phone": "بلا رقم", "no_consent": "بلا موافقة SMS", "duplicate_phone": "رقمه مكرر لمستلم آخر في الاختيار"}
     MAX_LINES, MAX_PEOPLE, MAX_SHOWN = 60, 300, 500
     PKEY = re.compile(r"^([muo]):(\d{1,9})$")
 
@@ -475,13 +510,20 @@ def register(A):
     def resolve(d, spec):
         """يحلّ الاختيار إلى مستلمين فريدين: الشخص الواحد يظهر مرة واحدة ولو انتمى لأكثر من فئة. المؤهَّل = فعّال + رقم + موافقة SMS (أعضاء فقط)."""
         people = {}; raw = {}; dups = [0]
+        staff_in = any(x in spec["audiences"] for x in ("admins", "line_supervisors", "management", "committee")) or any(k[0] in "uo" for k in spec["people"])
+        cmap = {(r["subject_type"], r["subject_id"]): r for r in d.execute("SELECT subject_type, subject_id, consent, phone FROM staff_sms_consent").fetchall()} if staff_in else {}
+        off_ok = staff_official_ids(d) if staff_in else set()
 
         def add(key, kind, row_id, name, phone, line, active, consent, cat):
             raw[cat] = raw.get(cat, 0) + 1
             p = people.get(key)
             if p is None:
+                if kind == "u":
+                    consent = consent_valid(cmap.get(("user", row_id)), phone)
+                elif kind == "o":
+                    consent = row_id in off_ok and consent_valid(cmap.get(("official", row_id)), phone)
                 people[key] = {"key": key, "kind": kind, "id": row_id, "name": name, "phone": phone or "", "line": line or "", "active": bool(active),
-                               "consent": bool(consent) and kind == "m", "cats": [cat]}
+                               "consent": bool(consent), "cats": [cat]}
             elif cat not in p["cats"]:
                 p["cats"].append(cat); dups[0] += 1
 
@@ -514,9 +556,14 @@ def register(A):
         if ids["o"]:
             for r in d.execute(f"SELECT o.id, o.full_name, o.phone, o.active, u.active AS uact FROM officials o LEFT JOIN users u ON u.id = o.user_id WHERE o.id IN ({','.join(map(str, ids['o']))}) ORDER BY o.id").fetchall():
                 add(f"o:{r['id']}", "o", r["id"], r["full_name"], r["phone"], "", r["active"] and r["uact"] in (None, 1), False, "محدَّد بالاسم")
-        elig, excl = [], []
+        elig, excl, seen = [], [], set()
         for p in people.values():
             reason = "inactive" if not p["active"] else "no_phone" if not p["phone"] else "no_consent" if not p["consent"] else None
+            if not reason:
+                ph = re.sub(r"\D", "", p["phone"])[-9:]      # الرقم نفسه لشخصين (عضو وموظف مثلاً) يصله مرة واحدة فقط
+                if ph in seen:
+                    reason = "duplicate_phone"
+                seen.add(ph)
             if reason:
                 excl.append({**p, "reason": reason})
             else:
@@ -543,6 +590,14 @@ def register(A):
         text = sms_text(raw, c["max_len"]) if (raw.strip() or need_text) else ""
         return text, spec_from(data)
 
+    def p9(phone):
+        return re.sub(r"\D", "", phone or "")[-9:]
+
+    def queued_for(d, pre):
+        """ما أُضيف فعلاً بهذه الرسالة اليوم: المفاتيح والأرقام. الرقم نفسه لا تصله الرسالة مرتين ولو اختلف المستلم (عضو ثم موظف مثلاً)."""
+        rs = d.execute("SELECT dedupe_key, phone FROM sms_queue WHERE dedupe_key LIKE ?", (pre + "%",)).fetchall()
+        return {r["dedupe_key"] for r in rs}, {p9(r["phone"]) for r in rs}
+
     def spec_view(spec):
         return {"audiences": spec["audiences"], "lines": len(spec["line_ids"]), "people": len(spec["people"])}
 
@@ -559,9 +614,9 @@ def register(A):
         for r in d.execute("SELECT m.id, m.full_name, m.phone, m.active, m.sms_consent, l.name AS ln FROM members m JOIN lines l ON l.id = m.line_id WHERE m.name_norm LIKE ? ORDER BY m.full_name LIMIT 15", (nq,)).fetchall():
             out.append({"key": f"m:{r['id']}", "name": r["full_name"], "type": "عضو", "line": r["ln"], "phone": mask(r["phone"]) if r["phone"] else "", "active": bool(r["active"]), "consent": bool(r["sms_consent"])})
         for r in d.execute("SELECT u.id, u.full_name, u.phone, u.active, u.role, l.name AS ln FROM users u LEFT JOIN lines l ON l.supervisor_id = u.id WHERE u.role IN ('abbot','line_supervisor') AND lower(u.full_name) LIKE ? ORDER BY u.full_name LIMIT 10", (lq,)).fetchall():
-            out.append({"key": f"u:{r['id']}", "name": r["full_name"], "type": "مدير" if r["role"] == "abbot" else "مشرف خط", "line": r["ln"] or "", "phone": mask(r["phone"]) if r["phone"] else "", "active": bool(r["active"]), "consent": False})
+            out.append({"key": f"u:{r['id']}", "name": r["full_name"], "type": "مدير" if r["role"] == "abbot" else "مشرف خط", "line": r["ln"] or "", "phone": mask(r["phone"]) if r["phone"] else "", "active": bool(r["active"]), "consent": staff_ok(d, "user", r["id"], r["phone"])})
         for r in d.execute("SELECT o.id, o.full_name, o.phone, o.active FROM officials o WHERE lower(o.full_name) LIKE ? ORDER BY o.full_name LIMIT 10", (lq,)).fetchall():
-            out.append({"key": f"o:{r['id']}", "name": r["full_name"], "type": "مسؤول", "line": "", "phone": mask(r["phone"]) if r["phone"] else "", "active": bool(r["active"]), "consent": False})
+            out.append({"key": f"o:{r['id']}", "name": r["full_name"], "type": "مسؤول", "line": "", "phone": mask(r["phone"]) if r["phone"] else "", "active": bool(r["active"]), "consent": staff_ok(d, "official", r["id"], r["phone"])})
         return jsonify({"ok": True, "items": out})
 
     @app.post("/api/sms/broadcast/preview")
@@ -577,9 +632,9 @@ def register(A):
         with_phone = active - sum(1 for p in rs["excluded"] if p["reason"] == "no_phone")
         already = 0
         if text and rows:
-            pre = f"bc:{bid_for(text)}:m:"
-            have = {r["dedupe_key"] for r in d.execute("SELECT dedupe_key FROM sms_queue WHERE dedupe_key LIKE ?", (pre + "%",)).fetchall()}
-            already = sum(1 for r in rows if f"{pre}{r['id']}" in have)
+            pre = f"bc:{bid_for(text)}:"
+            have, hph = queued_for(d, pre)
+            already = sum(1 for r in rows if f"{pre}{r['key']}" in have or p9(r["phone"]) in hph)
         reason, code = gate_reason(d, c)
         cap = capacity(d, c)
         new = len(rows) - already
@@ -603,7 +658,7 @@ def register(A):
                         "hours_estimate": -(-new // max(1, c["hourly_limit"])) if new else 0, "max_len": c["max_len"],
                         "sample": [{"key": r["key"], "name": r["name"], "phone": mask(r["phone"]), "line": r["line"], "cats": r["cats"]} for r in rows[:MAX_SHOWN]],
                         "excluded": [{"key": r["key"], "name": r["name"], "line": r["line"], "cats": r["cats"], "reason": r["reason"],
-                                      "reason_label": REASON[r["reason"]] + (" (لا سجل موافقة للموظفين)" if r["reason"] == "no_consent" and r["kind"] != "m" else "")} for r in rs["excluded"][:MAX_SHOWN]]})
+                                      "reason_label": REASON[r["reason"]]} for r in rs["excluded"][:MAX_SHOWN]]})
 
     @app.post("/api/sms/broadcast")
     @A.abbot_required
@@ -623,19 +678,25 @@ def register(A):
             raise ApiError(f"تغيّر عدد المستلمين منذ المعاينة ({len(rows)} الآن). أعد المعاينة.", 409, code="recipients_changed")
         if len(rows) > MAX_BULK:
             raise ApiError(f"عدد المستهدفين {len(rows)} يتجاوز {MAX_BULK} في الرسالة الواحدة. قلّل الاختيار.", 409, code="over_limit")
-        bid = bid_for(text); pre = f"bc:{bid}:m:"
-        have = {r["dedupe_key"] for r in d.execute("SELECT dedupe_key FROM sms_queue WHERE dedupe_key LIKE ?", (pre + "%",)).fetchall()}
-        new = [r for r in rows if f"{pre}{r['id']}" not in have]
+        bid = bid_for(text); pre = f"bc:{bid}:"
+        have, hph = queued_for(d, pre)
+        new = [r for r in rows if f"{pre}{r['key']}" not in have and p9(r["phone"]) not in hph]
         cap = capacity(d, c)
         if new and len(new) > cap:
             raise ApiError(f"عدد الجديد {len(new)} يتجاوز السعة المتاحة اليوم ({cap}) حسب الحد اليومي والطابور الحالي.", 409, code="over_capacity", capacity=cap)
         queued = dup = 0
         with tx() as t:
+            skip = {m["key"] for m in rows} - {m["key"] for m in new}
+            dup += len(skip)
             for m in rows:
+                if m["key"] in skip:
+                    continue
                 body = sms_text(A.wa_text(text, m["name"]), c["max_len"])
-                cur = t.execute("INSERT INTO sms_queue(dedupe_key, kind, phone, body, member_id, status, created_at, created_by, gateway_id) "
-                                "VALUES (?, 'announcement', ?, ?, ?, 'pending', ?, ?, ?) ON CONFLICT(dedupe_key) DO NOTHING",
-                                (f"{pre}{m['id']}", m["phone"], body, m["id"], A.now_iso(), g.user["id"], "deir-" + secrets.token_hex(10)))
+                member = m["kind"] == "m"
+                cur = t.execute("INSERT INTO sms_queue(dedupe_key, kind, phone, body, member_id, recipient_type, recipient_id, status, created_at, created_by, gateway_id) "
+                                "VALUES (?, 'announcement', ?, ?, ?, ?, ?, 'pending', ?, ?, ?) ON CONFLICT(dedupe_key) DO NOTHING",
+                                (f"{pre}{m['key']}", m["phone"], body, m["id"] if member else None, None if member else ("user" if m["kind"] == "u" else "official"),
+                                 None if member else m["id"], A.now_iso(), g.user["id"], "deir-" + secrets.token_hex(10)))
                 if cur.rowcount == 1:
                     queued += 1
                 else:
@@ -643,6 +704,132 @@ def register(A):
             A.audit("sms.broadcast", "sms_broadcast", bid, {"targets": len(rows), "queued": queued, "duplicates_skipped": dup, **spec_view(spec)})
             log(t, "info", "broadcast_queued", None, None, f"{bid} queued={queued} dup={dup}")
         return jsonify({"ok": True, "bid": bid, "targets": len(rows), "queued": queued, "duplicates_skipped": dup}), 201
+
+    # ------------------------------------------------------------ موافقات الموظفين (مشرف الدير فقط)
+    def staff_list(d):
+        cm = {(r["subject_type"], r["subject_id"]): r for r in d.execute(
+            "SELECT c.*, g.full_name AS granted_name, v.full_name AS revoked_name FROM staff_sms_consent c LEFT JOIN users g ON g.id = c.granted_by LEFT JOIN users v ON v.id = c.revoked_by").fetchall()}
+        out = []
+
+        def item(typ, sid, name, phone, active, cats, line):
+            row = cm.get((typ, sid)); ok = consent_valid(row, phone)
+            state = "granted" if ok else ("stale" if row and row["consent"] == 1 else "revoked" if row and row["revoked_at"] else "none")
+            out.append({"key": f"{'u' if typ == 'user' else 'o'}:{sid}", "type": typ, "id": sid, "name": name, "cats": cats, "line": line or "", "phone": mask(phone) if phone else "",
+                        "has_phone": bool(phone), "active": bool(active), "consent": ok, "state": state,
+                        "eligible": bool(ok and active and phone), "granted_at": row["granted_at"] if row else None, "granted_by": row["granted_name"] if row else None,
+                        "source": SRC.get(row["source"], row["source"]) if row and row["source"] else None, "attested": bool(row and row["attested"]),
+                        "revoked_at": row["revoked_at"] if row else None, "revoked_by": row["revoked_name"] if row else None})
+        for r in d.execute("SELECT u.id, u.full_name, u.phone, u.active, u.role, l.name AS ln FROM users u LEFT JOIN lines l ON l.supervisor_id = u.id WHERE u.role IN ('abbot','line_supervisor') ORDER BY u.role, u.full_name").fetchall():
+            item("user", r["id"], r["full_name"], r["phone"], r["active"], ["المدراء" if r["role"] == "abbot" else "مشرفو الخطوط"], r["ln"])
+        depts = {}
+        for r in d.execute("SELECT DISTINCT op.official_id, p.department FROM official_positions op JOIN org_positions p ON p.id = op.position_id WHERE p.department IN ('general','advisory')").fetchall():
+            depts.setdefault(r["official_id"], set()).add(r["department"])
+        for r in d.execute("SELECT o.id, o.full_name, o.phone, o.active, u.active AS uact FROM officials o LEFT JOIN users u ON u.id = o.user_id ORDER BY o.full_name").fetchall():
+            if r["id"] in depts:
+                item("official", r["id"], r["full_name"], r["phone"], bool(r["active"]) and r["uact"] in (None, 1), [STAFF_DEPT[k] for k in ("general", "advisory") if k in depts[r["id"]]], "")
+        return out
+
+    @app.get("/api/sms/staff")
+    @A.abbot_required
+    @guard
+    def api_sms_staff_list():
+        d = db(); items = staff_list(d)
+        q = (request.args.get("q") or "").strip().lower()
+        if q:
+            items = [x for x in items if q in x["name"].lower() or any(q in c for c in x["cats"])]
+        return jsonify({"ok": True, "items": items, "sources": SRC, "total": len(items), "granted": sum(1 for x in items if x["consent"]),
+                        "eligible": sum(1 for x in items if x["eligible"])})
+
+    def staff_subject(d, typ, sid):
+        """الموظف المستحق للموافقة فقط: مدير/مشرف خط، أو مسؤول بمنصب في إدارة الدير أو لجنة الدير."""
+        if typ not in ("user", "official"):
+            raise ApiError("نوع غير صالح", 400)
+        for x in staff_list(d):
+            if x["type"] == typ and x["id"] == sid:
+                return x
+        raise ApiError("الموظف غير موجود ضمن الفئات المؤهَّلة (مدير، مشرف خط، إدارة الدير، لجنة الدير)", 404)
+
+    REVOKE_SRC = set(SRC) | {"admin_panel", "phone_changed"}
+
+    def revoke_in_tx(t, typ, sid, who, source, note=""):
+        """يلغي موافقة سارية ويحفظ التاريخ ويوقف المعلّق. يعيد (changed, cancelled, in_flight)."""
+        ts = A.now_iso()
+        cur = t.execute("SELECT consent, phone FROM staff_sms_consent WHERE subject_type = ? AND subject_id = ?", (typ, sid)).fetchone()
+        if not cur or cur["consent"] != 1:
+            return False, 0, 0
+        t.execute("UPDATE staff_sms_consent SET consent = 0, revoked_at = ?, revoked_by = ?, updated_at = ? WHERE subject_type = ? AND subject_id = ?", (ts, who, ts, typ, sid))
+        t.execute("INSERT INTO staff_sms_consent_log(subject_type, subject_id, action, at, by_user, source, attested, phone, note) VALUES (?,?, 'revoke', ?,?,?,0,?,?)",
+                  (typ, sid, ts, who, source, cur["phone"], note[:200]))
+        # الرسائل المعلّقة التي لم تُسحب بعد لا تخرج أبداً
+        cancelled = t.execute("UPDATE sms_queue SET status = 'failed', error_code = 'consent_withdrawn', error_msg = ?, finished_at = ? WHERE recipient_type = ? AND recipient_id = ? AND status = 'pending'",
+                              ("سُحبت موافقة SMS", ts, typ, sid)).rowcount
+        flight = t.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE recipient_type = ? AND recipient_id = ? AND status = 'processing'", (typ, sid)).fetchone()["n"]
+        log(t, "info", "staff_consent_revoked", None, None, f"{typ}:{sid} src={source} cancelled={cancelled} in_flight={flight}")
+        return True, cancelled, flight
+
+    def on_staff_phone_change(typ, sid, new_phone):
+        """يُستدعى بعد حفظ تغيير رقم موظف: الموافقة كانت على الرقم القديم، فتُلغى نهائياً (لا تعود لو أُعيد الرقم القديم). لا تكسر شيئاً إن لم تُرحَّل القاعدة."""
+        try:
+            with tx() as t:
+                t.lock("sms_claim")
+                row = t.execute("SELECT consent, phone FROM staff_sms_consent WHERE subject_type = ? AND subject_id = ?", (typ, sid)).fetchone()
+                if row and row["consent"] == 1 and row["phone"] != new_phone:
+                    revoke_in_tx(t, typ, sid, g.user["id"] if getattr(g, "user", None) else None, "phone_changed", "تغيّر رقم الموظف")
+                    A.audit("sms.staff_consent_revoke", "staff_sms_consent", f"{typ}:{sid}", {"reason": "phone_changed"})
+        except Exception as e:   # noqa: BLE001 — جدول غير مرحَّل أو خطأ عابر: فحص الرقم لحظة السحب يبقى خط الدفاع
+            app.logger.warning("staff consent phone-change check skipped: %s", e)
+    A.sms_staff_phone_changed = on_staff_phone_change
+
+    @app.post("/api/sms/staff/<typ>/<int:sid>/consent")
+    @A.abbot_required
+    @guard
+    def api_sms_staff_consent(typ, sid):
+        """يسجّل مشرف الدير موافقة موظف أو إلغاءها نيابةً عنه. المنح يتطلب إقرار أخذ الموافقة ومصدراً؛ والإلغاء لا يحذف شيئاً."""
+        data = A.body(); who = g.user["id"]; ts = A.now_iso()
+        want = data.get("consent")
+        if want not in (True, False, 1, 0) or isinstance(want, float):
+            raise ApiError("حدّد consent: true أو false", 400)
+        src = str(data.get("source") or "")
+        if want:
+            if src not in SRC:
+                raise ApiError("اختر مصدر الموافقة (مباشرة، مكالمة، كتابياً، رسالة)", 400, code="source_required")
+            if data.get("attested") is not True:
+                raise ApiError("يجب الإقرار بأن الموافقة أُخذت من الشخص نفسه.", 400, code="attestation_required")
+        cancelled = flight = 0
+        with tx() as t:
+            t.lock("sms_claim")                      # يتسلسل مع سحب الهاتف: لا يُسحب شيء بين فحص الموافقة وإلغائها
+            x = staff_subject(t, typ, sid)
+            if want:
+                phone = (t.execute("SELECT phone FROM " + ("users" if typ == "user" else "officials") + " WHERE id = ?", (sid,)).fetchone() or {})["phone"]
+                if not phone:
+                    raise ApiError("لا يمكن تسجيل الموافقة: لا رقم جوال لهذا الموظف.", 400, code="no_phone")
+                if not x["active"]:
+                    raise ApiError("الموظف غير فعّال.", 400, code="inactive")
+                if x["consent"]:
+                    return jsonify({"ok": True, "changed": False, "item": x})
+                note = str(data.get("note") or "")[:200]
+                t.execute("INSERT INTO staff_sms_consent(subject_type, subject_id, consent, phone, granted_at, granted_by, source, attested, revoked_at, revoked_by, updated_at) "
+                          "VALUES (?,?,1,?,?,?,?,1,NULL,NULL,?) ON CONFLICT(subject_type, subject_id) DO UPDATE SET consent = 1, phone = excluded.phone, granted_at = excluded.granted_at, "
+                          "granted_by = excluded.granted_by, source = excluded.source, attested = 1, revoked_at = NULL, revoked_by = NULL, updated_at = excluded.updated_at",
+                          (typ, sid, phone, ts, who, src, ts))
+                t.execute("INSERT INTO staff_sms_consent_log(subject_type, subject_id, action, at, by_user, source, attested, phone, note) VALUES (?,?, 'grant', ?,?,?,1,?,?)", (typ, sid, ts, who, src, phone, note))
+                A.audit("sms.staff_consent_grant", "staff_sms_consent", f"{typ}:{sid}", {"source": src})
+            else:
+                rsrc = src if src in REVOKE_SRC else "admin_panel"
+                changed, cancelled, flight = revoke_in_tx(t, typ, sid, who, rsrc, str(data.get("note") or ""))
+                if not changed:
+                    return jsonify({"ok": True, "changed": False, "item": x})
+                A.audit("sms.staff_consent_revoke", "staff_sms_consent", f"{typ}:{sid}", {"cancelled_pending": cancelled, "in_flight": flight})
+        return jsonify({"ok": True, "changed": True, "cancelled_pending": cancelled, "in_flight": flight, "item": staff_subject(db(), typ, sid)})
+
+    @app.get("/api/sms/staff/<typ>/<int:sid>/history")
+    @A.abbot_required
+    @guard
+    def api_sms_staff_history(typ, sid):
+        d = db(); staff_subject(d, typ, sid)
+        rows = d.execute("SELECT l.id, l.action, l.at, l.source, l.attested, l.note, u.full_name AS by_name FROM staff_sms_consent_log l LEFT JOIN users u ON u.id = l.by_user "
+                         "WHERE l.subject_type = ? AND l.subject_id = ? ORDER BY l.id DESC LIMIT 100", (typ, sid)).fetchall()
+        return jsonify({"ok": True, "items": [{"id": r["id"], "action": r["action"], "at": r["at"], "by": r["by_name"], "source": SRC.get(r["source"], r["source"]), "attested": bool(r["attested"]), "note": r["note"]} for r in rows]})
 
     def bc_summary(rows):
         out = {"pending": 0, "processing": 0, "sent": 0, "failed": 0}
@@ -671,7 +858,7 @@ def register(A):
     def api_sms_broadcast_status(bid):
         if not BID_RE.match(bid):
             raise ApiError("معرّف غير صالح", 400)
-        rows = db().execute("SELECT status, error_code FROM sms_queue WHERE dedupe_key LIKE ?", (f"bc:{bid}:m:%",)).fetchall()
+        rows = db().execute("SELECT status, error_code FROM sms_queue WHERE dedupe_key LIKE ?", (f"bc:{bid}:%",)).fetchall()
         if not rows:
             raise ApiError("غير موجودة", 404)
         counts, errs = bc_summary(rows)

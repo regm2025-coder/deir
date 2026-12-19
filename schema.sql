@@ -298,7 +298,9 @@ CREATE TABLE IF NOT EXISTS sms_queue (
   error_code      TEXT,
   error_msg       TEXT,
   needs_review    INTEGER NOT NULL DEFAULT 0,
-  gateway_id      TEXT
+  gateway_id      TEXT,
+  recipient_type  TEXT,                      -- NULL/member = عضو (member_id) | user | official: موظف بلا ربط بـ member_id
+  recipient_id    INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_sms_q_status ON sms_queue(status, next_attempt_at, id);
 CREATE INDEX IF NOT EXISTS idx_sms_q_sent ON sms_queue(sent_ts);
@@ -314,3 +316,36 @@ CREATE TABLE IF NOT EXISTS sms_log (
   detail    TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_sms_log_ts ON sms_log(id);
+
+-- ===== موافقة موظفي الدير على استقبال SMS (مستقلة عن موافقة الأعضاء). إضافة بحتة. الافتراضي «غير موافق»: لا صف = لا موافقة.
+-- subject_type: user (مدير abbot أو مشرف خط line_supervisor) | official (مسؤول بمنصب في قسم general أو advisory). بلا مفتاح أجنبي لأن المرجع متعدد الجداول.
+CREATE TABLE IF NOT EXISTS staff_sms_consent (
+  subject_type TEXT NOT NULL CHECK (subject_type IN ('user','official')),
+  subject_id   INTEGER NOT NULL,
+  consent      INTEGER NOT NULL DEFAULT 0 CHECK (consent IN (0,1)),
+  phone        TEXT,                                  -- الرقم الذي وُوفق عليه؛ تغيّر الرقم يُسقط الموافقة
+  granted_at   TEXT,
+  granted_by   INTEGER REFERENCES users(id),
+  source       TEXT,
+  attested     INTEGER NOT NULL DEFAULT 0,            -- 1 = سُجّلت بعد أخذ موافقة الشخص نفسه
+  revoked_at   TEXT,
+  revoked_by   INTEGER REFERENCES users(id),
+  updated_at   TEXT NOT NULL,
+  PRIMARY KEY (subject_type, subject_id)
+);
+-- سجل للإضافة فقط: كل منح وكل إلغاء يبقى ولا يُحذف
+CREATE TABLE IF NOT EXISTS staff_sms_consent_log (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  subject_type TEXT NOT NULL CHECK (subject_type IN ('user','official')),
+  subject_id   INTEGER NOT NULL,
+  action       TEXT NOT NULL CHECK (action IN ('grant','revoke')),
+  at           TEXT NOT NULL,
+  by_user      INTEGER REFERENCES users(id),
+  source       TEXT,
+  attested     INTEGER NOT NULL DEFAULT 0,
+  phone        TEXT,
+  note         TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_staff_consent_log ON staff_sms_consent_log(subject_type, subject_id, id);
+CREATE TRIGGER IF NOT EXISTS trg_staff_consent_log_no_update BEFORE UPDATE ON staff_sms_consent_log BEGIN SELECT RAISE(ABORT, 'سجل الموافقات للإضافة فقط'); END;
+CREATE TRIGGER IF NOT EXISTS trg_staff_consent_log_no_delete BEFORE DELETE ON staff_sms_consent_log BEGIN SELECT RAISE(ABORT, 'سجل الموافقات للإضافة فقط'); END;

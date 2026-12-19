@@ -1,6 +1,6 @@
 // نظام الدير — Service Worker: يخزّن واجهة التطبيق (HTML/CSS/JS/خطوط/أيقونات/مكتبة QR) ليعمل دون إنترنت.
 // لا تُخزَّن بيانات الأعضاء ولا أي طلب /api (باستثناء شعار الدير غير الحساس). عمليات الحضور تُحفظ في IndexedDB لا هنا.
-const CACHE = "deir-shell-v18";
+const CACHE = "deir-shell-v19";
 const SHELL = ["/", "/static/css/app.css", "/static/js/install.js", "/static/js/core.js", "/static/js/offdata.js", "/static/js/offline.js", "/static/js/pages.js", "/static/js/members.js", "/static/js/org.js", "/static/js/whatsapp.js", "/static/js/sms.js",
   "/static/js/scan.js", "/static/js/cards.js", "/static/js/boot.js", "/static/img/emblem.svg", "/static/img/icon-192.png", "/static/img/icon-512.png",
   "/static/vendor/qrcode.js", "/static/vendor/jsQR.js", "/static/fonts/Tajawal-Regular.ttf", "/static/fonts/Tajawal-Medium.ttf",

@@ -856,6 +856,8 @@ def api_supervisor_update(uid):
         if "users.phone" in str(e):
             raise ApiError("رقم الجوال مسجّل لمشرف آخر", 409)
         raise ApiError("يوجد خط بنفس الاسم", 409)
+    if "phone" in fields and fields["phone"] != sup["phone"] and hasattr(sys.modules[__name__], "sms_staff_phone_changed"):
+        sms_staff_phone_changed("user", uid, fields["phone"])    # الموافقة كانت على الرقم القديم
     return jsonify({"ok": True})
 
 
@@ -2524,6 +2526,8 @@ def api_org_account_update(oid):
             audit("org.account.update", "official", oid, changes)
     except DB.IntegrityError:
         raise ApiError("رقم الجوال مسجّل لحساب آخر", 409)
+    if "phone" in fields and fields["phone"] != o["phone"] and hasattr(sys.modules[__name__], "sms_staff_phone_changed"):
+        sms_staff_phone_changed("official", oid, fields["phone"])
     return jsonify({"ok": True})
 
 

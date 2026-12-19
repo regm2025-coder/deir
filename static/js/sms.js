@@ -155,7 +155,7 @@
         $$("[data-rv]", box).forEach((b) => (b.onclick = async () => {
           const x = byKey(b.dataset.rv);
           if (!confirm(`إلغاء موافقة «${x.name}» على استقبال SMS؟ ستُلغى رسائله المعلّقة، ويبقى سجل الموافقة السابق.`)) return;
-          try { const o = await api(`/sms/staff/${x.type}/${x.id}/consent`, { method: "POST", body: { consent: false } }); toast(o.cancelled_pending ? `أُلغيت الموافقة وأُوقفت ${o.cancelled_pending} رسالة معلّقة` : "أُلغيت الموافقة"); load(); } catch (e) { toast(e.message, "err"); }
+          try { const o = await api(`/sms/staff/${x.type}/${x.id}/consent`, { method: "POST", body: { consent: false } }); toast((o.cancelled_pending ? `أُلغيت الموافقة وأُوقفت ${o.cancelled_pending} رسالة معلّقة` : "أُلغيت الموافقة") + (o.in_flight ? ` — تنبيه: ${o.in_flight} رسالة سحبها الهاتف قبل الإلغاء وقد تصل` : "")); load(); } catch (e) { toast(e.message, "err"); }
         }));
         $$("[data-hs]", box).forEach((b) => (b.onclick = () => history(byKey(b.dataset.hs))));
       } catch (e) { box.innerHTML = html`<div class="empty"><p>${e.message}</p></div>`.s; }

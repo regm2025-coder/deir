@@ -590,6 +590,14 @@ def register(A):
         text = sms_text(raw, c["max_len"]) if (raw.strip() or need_text) else ""
         return text, spec_from(data)
 
+    def p9(phone):
+        return re.sub(r"\D", "", phone or "")[-9:]
+
+    def queued_for(d, pre):
+        """ما أُضيف فعلاً بهذه الرسالة اليوم: المفاتيح والأرقام. الرقم نفسه لا تصله الرسالة مرتين ولو اختلف المستلم (عضو ثم موظف مثلاً)."""
+        rs = d.execute("SELECT dedupe_key, phone FROM sms_queue WHERE dedupe_key LIKE ?", (pre + "%",)).fetchall()
+        return {r["dedupe_key"] for r in rs}, {p9(r["phone"]) for r in rs}
+
     def spec_view(spec):
         return {"audiences": spec["audiences"], "lines": len(spec["line_ids"]), "people": len(spec["people"])}
 
@@ -625,8 +633,8 @@ def register(A):
         already = 0
         if text and rows:
             pre = f"bc:{bid_for(text)}:"
-            have = {r["dedupe_key"] for r in d.execute("SELECT dedupe_key FROM sms_queue WHERE dedupe_key LIKE ?", (pre + "%",)).fetchall()}
-            already = sum(1 for r in rows if f"{pre}{r['key']}" in have)
+            have, hph = queued_for(d, pre)
+            already = sum(1 for r in rows if f"{pre}{r['key']}" in have or p9(r["phone"]) in hph)
         reason, code = gate_reason(d, c)
         cap = capacity(d, c)
         new = len(rows) - already
@@ -671,14 +679,18 @@ def register(A):
         if len(rows) > MAX_BULK:
             raise ApiError(f"عدد المستهدفين {len(rows)} يتجاوز {MAX_BULK} في الرسالة الواحدة. قلّل الاختيار.", 409, code="over_limit")
         bid = bid_for(text); pre = f"bc:{bid}:"
-        have = {r["dedupe_key"] for r in d.execute("SELECT dedupe_key FROM sms_queue WHERE dedupe_key LIKE ?", (pre + "%",)).fetchall()}
-        new = [r for r in rows if f"{pre}{r['key']}" not in have]
+        have, hph = queued_for(d, pre)
+        new = [r for r in rows if f"{pre}{r['key']}" not in have and p9(r["phone"]) not in hph]
         cap = capacity(d, c)
         if new and len(new) > cap:
             raise ApiError(f"عدد الجديد {len(new)} يتجاوز السعة المتاحة اليوم ({cap}) حسب الحد اليومي والطابور الحالي.", 409, code="over_capacity", capacity=cap)
         queued = dup = 0
         with tx() as t:
+            skip = {m["key"] for m in rows} - {m["key"] for m in new}
+            dup += len(skip)
             for m in rows:
+                if m["key"] in skip:
+                    continue
                 body = sms_text(A.wa_text(text, m["name"]), c["max_len"])
                 member = m["kind"] == "m"
                 cur = t.execute("INSERT INTO sms_queue(dedupe_key, kind, phone, body, member_id, recipient_type, recipient_id, status, created_at, created_by, gateway_id) "
@@ -737,26 +749,58 @@ def register(A):
                 return x
         raise ApiError("الموظف غير موجود ضمن الفئات المؤهَّلة (مدير، مشرف خط، إدارة الدير، لجنة الدير)", 404)
 
+    REVOKE_SRC = set(SRC) | {"admin_panel", "phone_changed"}
+
+    def revoke_in_tx(t, typ, sid, who, source, note=""):
+        """يلغي موافقة سارية ويحفظ التاريخ ويوقف المعلّق. يعيد (changed, cancelled, in_flight)."""
+        ts = A.now_iso()
+        cur = t.execute("SELECT consent, phone FROM staff_sms_consent WHERE subject_type = ? AND subject_id = ?", (typ, sid)).fetchone()
+        if not cur or cur["consent"] != 1:
+            return False, 0, 0
+        t.execute("UPDATE staff_sms_consent SET consent = 0, revoked_at = ?, revoked_by = ?, updated_at = ? WHERE subject_type = ? AND subject_id = ?", (ts, who, ts, typ, sid))
+        t.execute("INSERT INTO staff_sms_consent_log(subject_type, subject_id, action, at, by_user, source, attested, phone, note) VALUES (?,?, 'revoke', ?,?,?,0,?,?)",
+                  (typ, sid, ts, who, source, cur["phone"], note[:200]))
+        # الرسائل المعلّقة التي لم تُسحب بعد لا تخرج أبداً
+        cancelled = t.execute("UPDATE sms_queue SET status = 'failed', error_code = 'consent_withdrawn', error_msg = ?, finished_at = ? WHERE recipient_type = ? AND recipient_id = ? AND status = 'pending'",
+                              ("سُحبت موافقة SMS", ts, typ, sid)).rowcount
+        flight = t.execute("SELECT COUNT(*) AS n FROM sms_queue WHERE recipient_type = ? AND recipient_id = ? AND status = 'processing'", (typ, sid)).fetchone()["n"]
+        log(t, "info", "staff_consent_revoked", None, None, f"{typ}:{sid} src={source} cancelled={cancelled} in_flight={flight}")
+        return True, cancelled, flight
+
+    def on_staff_phone_change(typ, sid, new_phone):
+        """يُستدعى بعد حفظ تغيير رقم موظف: الموافقة كانت على الرقم القديم، فتُلغى نهائياً (لا تعود لو أُعيد الرقم القديم). لا تكسر شيئاً إن لم تُرحَّل القاعدة."""
+        try:
+            with tx() as t:
+                t.lock("sms_claim")
+                row = t.execute("SELECT consent, phone FROM staff_sms_consent WHERE subject_type = ? AND subject_id = ?", (typ, sid)).fetchone()
+                if row and row["consent"] == 1 and row["phone"] != new_phone:
+                    revoke_in_tx(t, typ, sid, g.user["id"] if getattr(g, "user", None) else None, "phone_changed", "تغيّر رقم الموظف")
+                    A.audit("sms.staff_consent_revoke", "staff_sms_consent", f"{typ}:{sid}", {"reason": "phone_changed"})
+        except Exception as e:   # noqa: BLE001 — جدول غير مرحَّل أو خطأ عابر: فحص الرقم لحظة السحب يبقى خط الدفاع
+            app.logger.warning("staff consent phone-change check skipped: %s", e)
+    A.sms_staff_phone_changed = on_staff_phone_change
+
     @app.post("/api/sms/staff/<typ>/<int:sid>/consent")
     @A.abbot_required
     @guard
     def api_sms_staff_consent(typ, sid):
         """يسجّل مشرف الدير موافقة موظف أو إلغاءها نيابةً عنه. المنح يتطلب إقرار أخذ الموافقة ومصدراً؛ والإلغاء لا يحذف شيئاً."""
-        d = db(); data = A.body(); who = g.user["id"]; ts = A.now_iso()
-        x = staff_subject(d, typ, sid)
+        data = A.body(); who = g.user["id"]; ts = A.now_iso()
         want = data.get("consent")
-        if want not in (True, False, 1, 0):
+        if want not in (True, False, 1, 0) or isinstance(want, float):
             raise ApiError("حدّد consent: true أو false", 400)
-        phone = None
+        src = str(data.get("source") or "")
+        if want:
+            if src not in SRC:
+                raise ApiError("اختر مصدر الموافقة (مباشرة، مكالمة، كتابياً، رسالة)", 400, code="source_required")
+            if data.get("attested") is not True:
+                raise ApiError("يجب الإقرار بأن الموافقة أُخذت من الشخص نفسه.", 400, code="attestation_required")
+        cancelled = flight = 0
         with tx() as t:
+            t.lock("sms_claim")                      # يتسلسل مع سحب الهاتف: لا يُسحب شيء بين فحص الموافقة وإلغائها
+            x = staff_subject(t, typ, sid)
             if want:
-                src = str(data.get("source") or "")
-                if src not in SRC:
-                    raise ApiError("اختر مصدر الموافقة (مباشرة، مكالمة، كتابياً، رسالة)", 400, code="source_required")
-                if data.get("attested") is not True:
-                    raise ApiError("يجب الإقرار بأن الموافقة أُخذت من الشخص نفسه.", 400, code="attestation_required")
-                row = t.execute("SELECT phone, active FROM " + ("users" if typ == "user" else "officials") + " WHERE id = ?", (sid,)).fetchone()
-                phone = row["phone"] if row else None
+                phone = (t.execute("SELECT phone FROM " + ("users" if typ == "user" else "officials") + " WHERE id = ?", (sid,)).fetchone() or {})["phone"]
                 if not phone:
                     raise ApiError("لا يمكن تسجيل الموافقة: لا رقم جوال لهذا الموظف.", 400, code="no_phone")
                 if not x["active"]:
@@ -770,20 +814,13 @@ def register(A):
                           (typ, sid, phone, ts, who, src, ts))
                 t.execute("INSERT INTO staff_sms_consent_log(subject_type, subject_id, action, at, by_user, source, attested, phone, note) VALUES (?,?, 'grant', ?,?,?,1,?,?)", (typ, sid, ts, who, src, phone, note))
                 A.audit("sms.staff_consent_grant", "staff_sms_consent", f"{typ}:{sid}", {"source": src})
-                cancelled = 0
             else:
-                cur = t.execute("SELECT consent, phone FROM staff_sms_consent WHERE subject_type = ? AND subject_id = ?", (typ, sid)).fetchone()
-                if not cur or cur["consent"] != 1:
+                rsrc = src if src in REVOKE_SRC else "admin_panel"
+                changed, cancelled, flight = revoke_in_tx(t, typ, sid, who, rsrc, str(data.get("note") or ""))
+                if not changed:
                     return jsonify({"ok": True, "changed": False, "item": x})
-                t.execute("UPDATE staff_sms_consent SET consent = 0, revoked_at = ?, revoked_by = ?, updated_at = ? WHERE subject_type = ? AND subject_id = ?", (ts, who, ts, typ, sid))
-                t.execute("INSERT INTO staff_sms_consent_log(subject_type, subject_id, action, at, by_user, source, attested, phone, note) VALUES (?,?, 'revoke', ?,?,?,0,?,?)",
-                          (typ, sid, ts, who, str(data.get("source") or "admin_panel")[:40], cur["phone"], str(data.get("note") or "")[:200]))
-                # الرسائل المعلّقة التي لم تُسحب بعد لا تخرج أبداً
-                cancelled = t.execute("UPDATE sms_queue SET status = 'failed', error_code = 'consent_withdrawn', error_msg = ?, finished_at = ? WHERE recipient_type = ? AND recipient_id = ? AND status = 'pending'",
-                                      ("سُحبت موافقة SMS", ts, typ, sid)).rowcount
-                A.audit("sms.staff_consent_revoke", "staff_sms_consent", f"{typ}:{sid}", {"cancelled_pending": cancelled})
-                log(t, "info", "staff_consent_revoked", None, None, f"{typ}:{sid} cancelled={cancelled}")
-        return jsonify({"ok": True, "changed": True, "cancelled_pending": cancelled, "item": staff_subject(db(), typ, sid)})
+                A.audit("sms.staff_consent_revoke", "staff_sms_consent", f"{typ}:{sid}", {"cancelled_pending": cancelled, "in_flight": flight})
+        return jsonify({"ok": True, "changed": True, "cancelled_pending": cancelled, "in_flight": flight, "item": staff_subject(db(), typ, sid)})
 
     @app.get("/api/sms/staff/<typ>/<int:sid>/history")
     @A.abbot_required
